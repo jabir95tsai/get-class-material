@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from ntu_cool_materials.course_pipeline import CoursePlan, WeekPlan, download_files
-from ntu_cool_materials.notebooklm import build_import_plan
+from ntu_cool_materials.gemini_notebook import build_import_plan
 
 
 class ExcelDownloadImportTests(unittest.TestCase):

@@ -1,4 +1,4 @@
-"""NotebookLM API transport for the existing locked, resumable import planner.
+"""Gemini Notebook API transport for the existing locked, resumable import planner.
 
 Uses the optional unofficial notebooklm-py package. Login runs through
 notebooklm-py's own `notebooklm login`; this module never extracts browser cookies.
@@ -17,13 +17,13 @@ import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .notebooklm import import_plan
-from .notebooklm_journal import STATE_NAME, read_state
-from .notebooklm_models import (
-    ANNOUNCEMENT_PATHS, ImportPlan, ImportResult, NotebookLMError, Source, is_announcement_title, strip_legacy_hash,
+from .gemini_notebook import import_plan
+from .gemini_notebook_journal import STATE_NAME, read_state
+from .gemini_notebook_models import (
+    ANNOUNCEMENT_PATHS, GeminiNotebookError, ImportPlan, ImportResult, Source, is_announcement_title, strip_legacy_hash,
     upload_title_matches, validate_notebook_url,
 )
-from .notebooklm_plan import build_import_plan
+from .gemini_notebook_plan import build_import_plan
 from . import console
 from .i18n import t
 from .session_paths import secrets_dir
@@ -56,9 +56,9 @@ def api_available() -> bool:
 
 
 def install_hint() -> str:
-    """How to enable NotebookLM import for the Python that is running now."""
-    lines = [f'  "{sys.executable}" -m pip install "get-class-material[notebooklm]"',
-             "  python -m ntu_cool_materials.notebooklm_login"]
+    """How to enable Gemini Notebook import for the Python that is running now."""
+    lines = [f'  "{sys.executable}" -m pip install "get-class-material[gemini-notebook]"',
+             "  python -m ntu_cool_materials.gemini_notebook_login"]
     return "\n".join(lines)
 
 
@@ -67,14 +67,21 @@ def _api_home() -> Path:
     return secrets_dir().resolve() / "notebooklm-api"
 
 
-def trigger_interactive_login(storage_path: Path | None = None) -> bool:
-    """Launch a browser window for Google NotebookLM login and wait for completion."""
-    print(t("NotebookLM：Google 登入未就緒或已過期，正在開啟瀏覽器登入視窗...",
-            "NotebookLM: Google login missing or expired; opening a browser login window..."))
+def trigger_interactive_login(storage_path: Path | None = None, *, fresh: bool = False) -> bool:
+    """Launch a browser window for Google Gemini Notebook login and wait for completion.
+
+    ``fresh`` deletes the cached browser profile first, forcing a real Google sign-in.
+    """
+    if fresh:
+        print(t("Gemini Notebook：瀏覽器內的 Google 工作階段已失效，改用全新的瀏覽器設定檔重新登入...",
+                "Gemini Notebook: the browser's Google session is stale; signing in again with a clean browser profile..."))
+    else:
+        print(t("Gemini Notebook：Google 登入未就緒或已過期，正在開啟瀏覽器登入視窗...",
+                "Gemini Notebook: Google login missing or expired; opening a browser login window..."))
     print(t("請在開啟的視窗中完成 Google 登入；登入完成後視窗會自動關閉並繼續匯入。",
             "Finish the Google login in that window; it closes by itself and the import continues."))
 
-    login_cmd = [sys.executable, "-m", "ntu_cool_materials.notebooklm_login"]
+    login_cmd = [sys.executable, "-m", "ntu_cool_materials.gemini_notebook_login", *(["--fresh"] if fresh else [])]
     cmd = login_cmd.copy()
     # Prefer branded Chrome for Google login on Windows and on Macs with the
     # Chrome app installed. Windows can retry with Edge if the command fails.
@@ -138,8 +145,8 @@ def api_client_context(storage_path: Path | None = None):
         from notebooklm import NotebookLMClient
         from notebooklm.options import ClientConfig, RetryOptions, WebBackendConfig
     except ImportError:
-        raise NotebookLMError(t("尚未安裝 NotebookLM 匯入套件 notebooklm-py。請執行：\n",
-                                "The NotebookLM import package notebooklm-py isn't installed. Run:\n") + install_hint()) from None
+        raise GeminiNotebookError(t("尚未安裝 Gemini Notebook 匯入套件 notebooklm-py。請執行：\n",
+                                    "The Gemini Notebook import package notebooklm-py isn't installed. Run:\n") + install_hint()) from None
     # Mutations with an uncertain response must not be silently replayed.
     config = ClientConfig(backend=WebBackendConfig(), retry=RetryOptions(
         rate_limit_max_retries=0, server_error_max_retries=0))
@@ -149,7 +156,7 @@ def api_client_context(storage_path: Path | None = None):
 
 
 def _workbook_export(source: Source) -> bytes | None:
-    """Reproduce NotebookLM's Markdown export of our generated workbook tables."""
+    """Reproduce Gemini Notebook's Markdown export of our generated workbook tables."""
     raw = source.path.read_bytes()
     if hashlib.sha256(raw).hexdigest() != source.digest:
         return None
@@ -173,7 +180,7 @@ def _workbook_export(source: Source) -> bytes | None:
     return ("\n".join(rendered) + "\n\n").encode("utf-8")
 
 
-class NotebookLMAPIAdapter:
+class GeminiNotebookAPIAdapter:
     def __init__(self, expected_titles: set[str], *, storage_path: Path | None = None,
                  interactive: bool = False, explicit_url: bool = False, context_factory=None):
         self.expected_titles = expected_titles
@@ -191,24 +198,31 @@ class NotebookLMAPIAdapter:
         self._log_levels = {}
         if self._connect():
             return self
-        # One interactive Google login, then a single clean retry.
-        if (console.stdin_is_interactive() and self.context_factory is api_client_context
-                and trigger_interactive_login(resolve_api_storage(self.storage_path))):
-            print(t("NotebookLM：瀏覽器已關閉，正在驗證 API 登入…",
-                    "NotebookLM: browser closed; verifying API sign-in…"), flush=True)
-            if self._connect():
-                print(t("NotebookLM：API 登入已驗證；繼續執行匯入。",
-                        "NotebookLM: API sign-in verified; continuing the import."))
-                return self
-            raise NotebookLMError(t(
-                "瀏覽器結束登入流程，但 NotebookLM API 仍無法驗證登入。請重新登入後再試。",
-                "The browser finished its login flow, but NotebookLM could not verify API sign-in. Sign in again and retry.",
+        # Interactive Google login, then a clean retry. A cached browser profile can hold a
+        # half-dead Google session (SID without __Secure-1PSIDTS) that the window re-captures
+        # without asking to sign in, so a failed check is retried once with a fresh profile.
+        logged_in = False
+        if console.stdin_is_interactive() and self.context_factory is api_client_context:
+            for fresh in (False, True):
+                if not trigger_interactive_login(resolve_api_storage(self.storage_path), fresh=fresh):
+                    break
+                logged_in = True
+                print(t("Gemini Notebook：瀏覽器已關閉，正在驗證 API 登入…",
+                        "Gemini Notebook: browser closed; verifying API sign-in…"), flush=True)
+                if self._connect():
+                    print(t("Gemini Notebook：API 登入已驗證；繼續執行匯入。",
+                            "Gemini Notebook: API sign-in verified; continuing the import."))
+                    return self
+        if logged_in:
+            raise GeminiNotebookError(t(
+                "瀏覽器結束登入流程，但 Gemini Notebook API 仍無法驗證登入。請重新登入後再試。",
+                "The browser finished its login flow, but Gemini Notebook could not verify API sign-in. Sign in again and retry.",
             )) from None
-        raise NotebookLMError(t("API 登入未就緒或已過期；請先執行 python -m ntu_cool_materials.notebooklm_login，再重新匯入。",
-                                "NotebookLM login missing or expired; run python -m ntu_cool_materials.notebooklm_login, then import again.")) from None
+        raise GeminiNotebookError(t("API 登入未就緒或已過期；請先執行 python -m ntu_cool_materials.gemini_notebook_login，再重新匯入。",
+                                    "Gemini Notebook login missing or expired; run python -m ntu_cool_materials.gemini_notebook_login, then import again.")) from None
 
     def _connect(self) -> bool:
-        """Return False for SDK connection errors. Propagate cancellation and NotebookLMError."""
+        """Return False for SDK connection errors. Propagate cancellation and GeminiNotebookError."""
         self.runner = asyncio.Runner()
         # Library errors may contain authentication URLs; only our own messages escape.
         for name in ("notebooklm", "httpx", "httpcore"):
@@ -220,7 +234,7 @@ class NotebookLMAPIAdapter:
             self.client = self.runner.run(self.context.__aenter__())
         except BaseException as error:
             self._close()
-            if isinstance(error, (KeyboardInterrupt, SystemExit, NotebookLMError)):
+            if isinstance(error, (KeyboardInterrupt, SystemExit, GeminiNotebookError)):
                 raise
             return False
         if self.context_factory is api_client_context and self.storage_path is None:
@@ -244,8 +258,8 @@ class NotebookLMAPIAdapter:
             self.runner.run(self.context.__aexit__(kind, value, traceback))
         except Exception:
             if kind is None:
-                raise NotebookLMError(t("API 連線關閉未完成；請重新執行以核對紀錄，勿直接重送檔案。",
-                                        "The API connection didn't close cleanly; run again to reconcile the record instead of re-sending files.")) from None
+                raise GeminiNotebookError(t("API 連線關閉未完成；請重新執行以核對紀錄，勿直接重送檔案。",
+                                            "The API connection didn't close cleanly; run again to reconcile the record instead of re-sending files.")) from None
         finally:
             self._close()
 
@@ -253,38 +267,46 @@ class NotebookLMAPIAdapter:
         try:
             return self.runner.run(operation)
         except Exception:
-            raise NotebookLMError(t("NotebookLM API 操作未完成；請檢查登入、網路與來源狀態。未確認的上傳不會自動重送。",
-                                    "A NotebookLM API call didn't complete; check login, network and source status. Unconfirmed uploads are never re-sent automatically.")) from None
+            raise GeminiNotebookError(t("Gemini Notebook API 操作未完成；請檢查登入、網路與來源狀態。未確認的上傳不會自動重送。",
+                                        "A Gemini Notebook API call didn't complete; check login, network and source status. Unconfirmed uploads are never re-sent automatically.")) from None
 
     def open_notebook(self, url: str | None, title: str) -> str:
         if self.read_only and not url:
-            raise NotebookLMError(t("唯讀核對需要已有筆記本網址或課程對應紀錄。",
-                                    "A read-only check needs a notebook URL or a saved course mapping."))
+            raise GeminiNotebookError(t("唯讀核對需要已有筆記本網址或課程對應紀錄。",
+                                        "A read-only check needs a notebook URL or a saved course mapping."))
         owned = [n for n in self.call(self.client.notebooks.list()) if n.is_owner]
         chosen = None
         if url and self.explicit_url:
             target_id = validate_notebook_url(url).rsplit("/", 1)[-1]
             chosen = next((n for n in owned if n.id == target_id), None)
             if chosen is None:
-                raise NotebookLMError(t("指定筆記本不在目前帳號的「我的筆記本」中；已停止，請確認登入帳號及網址。",
-                                        "That notebook isn't among this account's own notebooks; stopped. Check the signed-in account and the URL."))
+                raise GeminiNotebookError(t("指定筆記本不在目前帳號的「我的筆記本」中；已停止，請確認登入帳號及網址。",
+                                            "That notebook isn't among this account's own notebooks; stopped. Check the signed-in account and the URL."))
         elif self.interactive and owned:
-            print(t("\n選擇 NotebookLM 匯入目標：", "\nPick the NotebookLM target:"))
-            print(t(f"0) [新增] 建立新的課程筆記本（名稱：{title}）", f"0) [new] Create a course notebook (name: {title})"))
-            default_choice = "0"
-            for i, notebook in enumerate(owned, 1):
-                is_previous = bool(url and validate_notebook_url(url).rsplit("/", 1)[-1] == notebook.id)
-                tag = t(" ★ (上次匯入)", " ★ (last import)") if is_previous else ""
-                if is_previous:
-                    default_choice = str(i)
-                print(f"{i}) {notebook.title}{tag}")
-            prompt = t(f"請選擇 [0-{len(owned)}，預設 {default_choice}]（q 取消）：",
-                       f"Choose [0-{len(owned)}, default {default_choice}] (q to cancel): ")
-            answer = console.choose(prompt, {str(i) for i in range(len(owned) + 1)}, default_choice)
+            print(t("\n選擇 Gemini Notebook 匯入目標：", "\nPick the Gemini Notebook target:"))
+            previous_id = validate_notebook_url(url).rsplit("/", 1)[-1] if url else None
+            previous = next((n for n in owned if n.id == previous_id), None)
+            print(t(f"1) [新增] 建立新的課程筆記本（名稱：{title}）", f"1) [new] Create a course notebook (name: {title})"))
+            if previous:
+                print(t(f"2) ★ 匯入上次的筆記本：{previous.title}", f"2) ★ Last import: {previous.title}"))
+            print(t("3) 其他筆記本…", "3) Other notebook…"))
+            choices = {"1", "2", "3"} if previous else {"1", "3"}
+            default_choice = "2" if previous else "1"
+            answer = console.choose(t(f"請選擇 [{'/'.join(sorted(choices))}，預設 {default_choice}]（q 取消）：",
+                                      f"Choose [{'/'.join(sorted(choices))}, default {default_choice}] (q to cancel): "),
+                                    choices, default_choice)
+            if answer == "2":
+                chosen = previous
+            elif answer == "3":
+                for i, notebook in enumerate(owned, 1):
+                    print(f"{i}) {notebook.title}")
+                answer = console.choose(t(f"請選擇筆記本 [1-{len(owned)}]（q 取消）：",
+                                          f"Choose a notebook [1-{len(owned)}] (q to cancel): "),
+                                        {str(i) for i in range(1, len(owned) + 1)}, "")
+                if answer != "q":
+                    chosen = owned[int(answer) - 1]
             if answer == "q":
-                raise NotebookLMError(t("已取消匯入。", "Import cancelled."))
-            if answer != "0":
-                chosen = owned[int(answer) - 1]
+                raise GeminiNotebookError(t("已取消匯入。", "Import cancelled."))
             target = chosen.title if chosen else title
             print(t(f"已選定匯入目標：{target}（{'已有筆記本' if chosen else '建立新筆記本'}）",
                     f"Import target: {target} ({'existing notebook' if chosen else 'new notebook'})"))
@@ -293,17 +315,17 @@ class NotebookLMAPIAdapter:
             chosen = next((n for n in owned if n.id == target_id), None)
             if chosen is None:
                 # Here the URL came from the course's saved mapping, not the user.
-                raise NotebookLMError(t("這門課先前匯入的筆記本不在目前帳號的「我的筆記本」中（可能已刪除或換了帳號）；"
-                                        "已停止。請用 --guide 重新選擇，或以 --notebooklm-url 指定筆記本。",
-                                        "The notebook this course was imported into isn't among this account's own "
-                                        "notebooks (deleted, or a different account); stopped. Re-pick with --guide, "
-                                        "or name one with --notebooklm-url."))
+                raise GeminiNotebookError(t("這門課先前匯入的筆記本不在目前帳號的「我的筆記本」中（可能已刪除或換了帳號）；"
+                                            "已停止。請用 --guide 重新選擇，或以 --gemini-notebook-url 指定筆記本。",
+                                            "The notebook this course was imported into isn't among this account's own "
+                                            "notebooks (deleted, or a different account); stopped. Re-pick with --guide, "
+                                            "or name one with --gemini-notebook-url."))
         if chosen is None:
             if self.read_only:
-                raise NotebookLMError(t("唯讀核對不會建立筆記本。", "A read-only check never creates notebooks."))
+                raise GeminiNotebookError(t("唯讀核對不會建立筆記本。", "A read-only check never creates notebooks."))
             chosen = self.call(self.client.notebooks.create(title))
         if not chosen.id:
-            raise NotebookLMError(t("API 沒有回傳筆記本 ID，已停止。", "The API returned no notebook ID; stopped."))
+            raise GeminiNotebookError(t("API 沒有回傳筆記本 ID，已停止。", "The API returned no notebook ID; stopped."))
         self.notebook_id = chosen.id
         # Keep the old hostname when supplied so existing journals stay in one record.
         return validate_notebook_url(url if (chosen and url and validate_notebook_url(url).rsplit("/", 1)[-1] == chosen.id) else f"https://notebook.google.com/notebook/{chosen.id}")
@@ -335,18 +357,18 @@ class NotebookLMAPIAdapter:
         expected = [s for s in rows if s.title in self.expected_titles]
         ordinary = [s for s in expected if not is_announcement_title(s.title)]
         if len({s.title for s in ordinary}) != len(ordinary):
-            raise NotebookLMError(t("筆記本有重複的教材檔名，請先核對來源；不會再上傳。",
-                                    "The notebook has duplicate source names; check them first. Nothing more will be uploaded."))
+            raise GeminiNotebookError(t("筆記本有重複的教材檔名，請先核對來源；不會再上傳。",
+                                        "The notebook has duplicate source names; check them first. Nothing more will be uploaded."))
         for source in expected:
             if source.status in (SourceStatus.PREPARING, SourceStatus.PROCESSING):
                 self.call(self.client.sources.wait_until_ready(self.notebook_id, source.id, timeout=180))
             elif source.status != SourceStatus.READY:
-                raise NotebookLMError(t("筆記本已有同名教材，但狀態錯誤或不明；請先核對來源，不會重送。",
-                                        "A source with this name exists but its status is failed or unknown; check it first. It won't be re-sent."))
+                raise GeminiNotebookError(t("筆記本已有同名教材，但狀態錯誤或不明；請先核對來源，不會重送。",
+                                            "A source with this name exists but its status is failed or unknown; check it first. It won't be re-sent."))
         rows = self._sources()
         if any(s.title in self.expected_titles and s.status != SourceStatus.READY for s in rows):
-            raise NotebookLMError(t("教材處理狀態尚未確認完成；已停止，不會重送。",
-                                    "Source processing isn't confirmed complete; stopped without re-sending."))
+            raise GeminiNotebookError(t("教材處理狀態尚未確認完成；已停止，不會重送。",
+                                        "Source processing isn't confirmed complete; stopped without re-sending."))
         ready = {s.id: s.title for s in rows if s.id and s.title and s.status == SourceStatus.READY}
         self._original_urls = {s.id: getattr(s, "download_url", None) for s in rows if s.id in ready}
         return ready
@@ -421,12 +443,12 @@ class NotebookLMAPIAdapter:
     def account_source_limit(self) -> int:
         try:
             limit = self.call(self.client.settings.get_account_limits()).source_limit
-        except NotebookLMError:
+        except GeminiNotebookError:
             limit = None
         if type(limit) is int and limit > 0:
             return limit
-        print(t("無法偵測 NotebookLM 來源上限，暫用 50。",
-                "Couldn't detect the NotebookLM source limit. Using 50."))
+        print(t("無法偵測 Gemini Notebook 來源上限，暫用 50。",
+                "Couldn't detect the Gemini Notebook source limit. Using 50."))
         return 50
 
     def source_count(self) -> int:
@@ -434,47 +456,47 @@ class NotebookLMAPIAdapter:
 
     def delete_sources(self, source_ids: set[str], *, keep_source_id: str) -> None:
         if self.read_only:
-            raise NotebookLMError(t("唯讀核對不會刪除來源。", "A read-only check never deletes sources."))
+            raise GeminiNotebookError(t("唯讀核對不會刪除來源。", "A read-only check never deletes sources."))
         if not source_ids:
             return
         from notebooklm.types import SourceStatus
         rows = self._sources()
         if not any(source.id == keep_source_id and source.status == SourceStatus.READY for source in rows):
-            raise NotebookLMError(t("新版公告尚未就緒，已保留舊公告。",
-                                    "The new announcement source is not ready; old sources were retained."))
+            raise GeminiNotebookError(t("新版公告尚未就緒，已保留舊公告。",
+                                        "The new announcement source is not ready; old sources were retained."))
         for source in rows:
             if source.id in source_ids and source.id != keep_source_id:
                 self.call(self.client.sources.delete(self.notebook_id, source.id))
         if any(source.id in source_ids for source in self._sources()):
-            raise NotebookLMError(t("新版公告已就緒，但舊公告尚未確認刪除；可重新執行核對。",
-                                    "New announcements are ready, but removal of old sources wasn't confirmed. Run again to reconcile."))
+            raise GeminiNotebookError(t("新版公告已就緒，但舊公告尚未確認刪除；可重新執行核對。",
+                                        "New announcements are ready, but removal of old sources wasn't confirmed. Run again to reconcile."))
 
     def restore_source_title(self, source_id: str, title: str) -> bool:
         if self.read_only:
-            raise NotebookLMError("Cannot rename a source during a read-only check")
+            raise GeminiNotebookError("Cannot rename a source during a read-only check")
         if any(upload_title_matches(title, row.title) and row.id != source_id for row in self._sources()):
             return False
         self.call(self.client.sources.rename(self.notebook_id, source_id, title))
         if not any(row.id == source_id and row.title == title for row in self._sources()):
-            raise NotebookLMError(t("新版來源已就緒，但無法確認重新命名；請重試。",
-                                    "The new source is ready, but its rename could not be confirmed. Retry the import."))
+            raise GeminiNotebookError(t("新版來源已就緒，但無法確認重新命名；請重試。",
+                                        "The new source is ready, but its rename could not be confirmed. Retry the import."))
         return True
 
     def upload(self, path: Path, title: str, *, on_created) -> None:
         if self.read_only:
-            raise NotebookLMError(t("唯讀核對不會上傳檔案。", "A read-only check never uploads files."))
+            raise GeminiNotebookError(t("唯讀核對不會上傳檔案。", "A read-only check never uploads files."))
         from notebooklm.types import SourceStatus
         source = self.call(self.client.sources.add_file(self.notebook_id, path, title=title))
         if not source.id:
-            raise NotebookLMError(t("上傳未回傳來源 ID。", "The upload returned no source ID."))
+            raise GeminiNotebookError(t("上傳未回傳來源 ID。", "The upload returned no source ID."))
         on_created(source.id)
         self.call(self.client.sources.wait_until_ready(self.notebook_id, source.id, timeout=180))
         rows = self._sources()
         matches = [s for s in rows if s.id == source.id and upload_title_matches(title, s.title)
                    and s.status == SourceStatus.READY]
         if len(matches) != 1:
-            raise NotebookLMError(t("API 上傳後未能確認相同來源 ID、檔名與完成狀態。",
-                                    "After uploading, the API couldn't confirm the same source ID, name and ready status."))
+            raise GeminiNotebookError(t("API 上傳後未能確認相同來源 ID、檔名與完成狀態。",
+                                        "After uploading, the API couldn't confirm the same source ID, name and ready status."))
 
 
 def run_api_import(course_dir: Path, *, notebook_url: str | None = None,
@@ -488,10 +510,10 @@ def run_api_import(course_dir: Path, *, notebook_url: str | None = None,
     Dry-run skips Excel conversion and returns before opening the API or writing
     the journal. Building a plan still hashes files and can split large MP4s
     into temporary parts. Verify-only can generate Excel sidecars during local
-    preparation and connects to NotebookLM to check the journal's source IDs.
+    preparation and connects to Gemini Notebook to check the journal's source IDs.
     """
     if max_sources is not None and max_sources < 1:
-        raise NotebookLMError(t("來源上限必須大於零。", "The source limit must be greater than zero."))
+        raise GeminiNotebookError(t("來源上限必須大於零。", "The source limit must be greater than zero."))
     if notebook_url:
         notebook_url = validate_notebook_url(notebook_url)
     if plan is None:
@@ -499,8 +521,8 @@ def run_api_import(course_dir: Path, *, notebook_url: str | None = None,
             # Folders downloaded before Excel conversion existed still get their Markdown.
             convert_spreadsheets(course_dir)
         plan = build_import_plan(course_dir, include_media=include_media)
-    print(t(f"NotebookLM API：{len(plan.sources)} 個候選來源。",
-            f"NotebookLM API: {len(plan.sources)} candidate source(s)."))
+    print(t(f"Gemini Notebook API：{len(plan.sources)} 個候選來源。",
+            f"Gemini Notebook API: {len(plan.sources)} candidate source(s)."))
     plan.print_skipped(show_details=show_skipped)
     if dry_run:
         for source in plan.sources:
@@ -520,10 +542,10 @@ def run_api_import(course_dir: Path, *, notebook_url: str | None = None,
                         expected_titles.add(item["title"])
         except Exception:
             pass
-    print(t("NotebookLM：正在連線並確認登入狀態…",
-            "NotebookLM: connecting and checking sign-in…"), flush=True)
-    with NotebookLMAPIAdapter(expected_titles, storage_path=storage_path,
-                             interactive=interactive, explicit_url=bool(notebook_url)) as adapter:
+    print(t("Gemini Notebook：正在連線並確認登入狀態…",
+            "Gemini Notebook: connecting and checking sign-in…"), flush=True)
+    with GeminiNotebookAPIAdapter(expected_titles, storage_path=storage_path,
+                                  interactive=interactive, explicit_url=bool(notebook_url)) as adapter:
         if verify_only:
             adapter.read_only = True
             state = read_state(plan.root / STATE_NAME)
@@ -544,15 +566,15 @@ def run_api_import(course_dir: Path, *, notebook_url: str | None = None,
             print(t("未建立筆記本、未上傳、未修改匯入紀錄。",
                     "No notebook created, nothing uploaded, import record unchanged."))
             if missing:
-                raise NotebookLMError(t("部分教材缺少可核對的來源 ID，或遠端來源尚未就緒；未重送。",
-                                        "Some materials lack a verifiable source ID or are not ready remotely; nothing re-sent."))
+                raise GeminiNotebookError(t("部分教材缺少可核對的來源 ID，或遠端來源尚未就緒；未重送。",
+                                            "Some materials lack a verifiable source ID or are not ready remotely; nothing re-sent."))
             result = ImportResult(unchanged=len(plan.sources), notebook_url=url)
         else:
             if max_sources is None:
                 max_sources = adapter.account_source_limit()
             result = import_plan(plan, adapter, notebook_url=notebook_url, max_sources=max_sources)
-    print(t(f"NotebookLM API：新增 {result.uploaded}，已存在 {result.unchanged}。",
-            f"NotebookLM API: {result.uploaded} added, {result.unchanged} already there."))
+    print(t(f"Gemini Notebook API：新增 {result.uploaded}，已存在 {result.unchanged}。",
+            f"Gemini Notebook API: {result.uploaded} added, {result.unchanged} already there."))
     if result.unverified:
         print(t(f"無法核對的舊紀錄：{result.unverified}。", f"Unverified legacy sources: {result.unverified}."))
     print(t(f"筆記本：{result.notebook_url}", f"Notebook: {result.notebook_url}"))

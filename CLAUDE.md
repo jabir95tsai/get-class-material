@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-Python 3.11+ CLI for downloading NTU COOL (Canvas) materials to a local course library and optionally importing them into NotebookLM. Canvas API calls use `urllib`. The DASH downloader uses `requests`. Playwright and yt-dlp are runtime dependencies. The Chromium browser binary is installed separately.
+Python 3.11+ CLI for downloading NTU COOL (Canvas) materials to a local course library and optionally importing them into Gemini Notebook. Canvas API calls use `urllib`. The DASH downloader uses `requests`. Playwright and yt-dlp are runtime dependencies. The Chromium browser binary is installed separately.
 
 ## Commands
 
@@ -28,7 +28,7 @@ python -m playwright install chromium
 Ruff checks unused imports, undefined names and unused `noqa` directives in the package and tests. Strict mypy checks `src/ntu_cool_materials/core` against Python 3.11. The import-direction test reads the Python syntax tree, including function-local imports. Core may import the standard library and other core modules. The tests use `unittest`.
 
 Console entry points (declared in `pyproject.toml`):
-- `ntu-cool-materials` → `ntu_cool_materials.cli:main` (subcommands: `courses`, `sync`, `announcements`, `download-course`, `pick`, `notebooklm`, `doctor`)
+- `ntu-cool-materials` → `ntu_cool_materials.cli:main` (subcommands: `courses`, `sync`, `announcements`, `download-course`, `pick`, `gemini-notebook` [alias `notebooklm`], `doctor`)
 - `get-class-material` → `ntu_cool_materials.cli:pick_main` (shortcut alias for `ntu-cool-materials pick`; school-neutral primary name)
 - `ntu-cool-gcm`       → same as `get-class-material` (legacy name, kept for existing users)
 - `ntu-cool-video`     → `cool_video:main` (DASH `.m4s` segment downloader + ffmpeg mux)
@@ -86,23 +86,23 @@ Both delegate `list_paginated` to `canvas_pagination.iter_page_items`, which wal
 4. After Pages, the pipeline checks the course Files area for additional visible files when the file stage is enabled. `download_youtube` batches missing YouTube IDs across weeks into `<course>/.media-cache/youtube/`, then links or copies each video to its titled destinations. An existing cookies file takes precedence. Otherwise the first attempt uses public access. After a failure, an interactive user can authorize a retry using browser cookies if ffmpeg is usable.
 5. The cool-video stage reuses an open course browser when available. Otherwise, if videos are pending, it opens a headless context, restores saved cookies and probes the course. If the probe fails, it closes that context. `--headless` records a failure at that point. In visible mode a fresh window handles SSO. The probe can fail during maintenance or a timeout as well as after expiry. The stage captures each pending item's view response and selects `altSourceUri` or `sourceUri`, including YouTube-backed sources.
 
-When the file or Page stage is enabled, `spreadsheet_convert.convert_spreadsheets` uses the optional `[excel]` dependency (also included in `[notebooklm]`) to write `<workbook-name>.md` beside eligible `.xlsx` and `.xls` files. A current sidecar is reused. Conversion errors for individual workbooks are recorded and processing continues.
+When the file or Page stage is enabled, `spreadsheet_convert.convert_spreadsheets` uses the optional `[excel]` dependency (also included in `[gemini-notebook]` / legacy `[notebooklm]`) to write `<workbook-name>.md` beside eligible `.xlsx` and `.xls` files. A current sidecar is reused. Conversion errors for individual workbooks are recorded and processing continues.
 
 A Playwright exception inside the cool-video stage is recorded in the course report. For Canvas session recovery, `_try_recover_session` requires the native NTU origin and visible mode. Opening a new recovery browser also requires interactive stdin.
 
 - `youtube_cookies.py` (`youtube-cookies`) is unrelated to NTU COOL — it's a Playwright helper that exports a Netscape `cookies.txt` from a dedicated browser profile so yt-dlp can hit member-only / age-gated YouTube videos.
 
-`core/selection.py` contains the numeric picker and course filters. `youtube_files.py` places cached videos using a hard link or a copy. For NotebookLM, `notebooklm_plan.py` scans and prepares local sources, `notebooklm_journal.py` owns the import lock and state file, and `notebooklm.py` coordinates resumable uploads.
+`core/selection.py` contains the numeric picker and course filters. `youtube_files.py` places cached videos using a hard link or a copy. For Gemini Notebook, `gemini_notebook_plan.py` scans and prepares local sources, `gemini_notebook_journal.py` owns the import lock and state file, and `gemini_notebook.py` coordinates resumable uploads.
 
 ## Preview and verification modes
 
 - `sync --dry-run` requires a token and queries Canvas for matching courses and files (and modules when enabled). With matching courses it opens the output SQLite manifest, which can create the directory, database and tables. It counts prospective downloads and skips writing course files and module snapshots.
-- `notebooklm --course-dir <dir> --dry-run` scans and hashes local candidates and skips Excel conversion, API login, upload and journal updates. With media enabled, a `.mp4` larger than 200,000,000 bytes can invoke ffprobe and ffmpeg and create temporary video parts. Add `--notebooklm-no-media` for a document-only preview.
-- `notebooklm --verify-only` prepares the local plan, which can generate Excel sidecars and temporary video parts, then checks remote source IDs when there are candidates. Verification leaves the remote notebook and local import journal unchanged. A missing login can still lead to a login prompt on a terminal.
+- `gemini-notebook --course-dir <dir> --dry-run` scans and hashes local candidates and skips Excel conversion, API login, upload and journal updates. With media enabled, a `.mp4` larger than 200,000,000 bytes can invoke ffprobe and ffmpeg and create temporary video parts. Add `--gemini-notebook-no-media` for a document-only preview.
+- `gemini-notebook --verify-only` prepares the local plan, which can generate Excel sidecars and temporary video parts, then checks remote source IDs when there are candidates. Verification leaves the remote notebook and local import journal unchanged. A missing login can still lead to a login prompt on a terminal.
 
 ## Conventions worth preserving
 
-- **Session paths.** `session_paths.secrets_dir()` reuses an existing `./.secrets` directory and otherwise selects `~/.ntu-cool-gcm/.secrets` for default session headers, browser profiles and YouTube cookies. Windows NTU account credentials use a separate user-bound DPAPI file at `~/.ntu-cool-gcm/credentials/ntu-cool.dpapi`. NotebookLM can use explicit SDK profile or storage settings. `~/.ntu-cool-gcm/notebooklm-storage.json` records a storage path.
+- **Session paths.** `session_paths.secrets_dir()` reuses an existing `./.secrets` directory and otherwise selects `~/.ntu-cool-gcm/.secrets` for default session headers, browser profiles and YouTube cookies. Windows NTU account credentials use a separate user-bound DPAPI file at `~/.ntu-cool-gcm/credentials/ntu-cool.dpapi`. Gemini Notebook can use explicit SDK profile or storage settings. `~/.ntu-cool-gcm/notebooklm-storage.json` records a storage path.
 - **Course output.** For `pick` and `download-course`, `--out` takes precedence. Otherwise `cli._resolve_output_dir` prefers `ntu-cool-gcm_material` under the user's Documents folder (the Windows known folder when available, otherwise `~/Documents`). It reuses `./ntu-cool-gcm_material` only if the Documents target is absent and the local directory already exists. `sync` and `announcements` default to `./materials`.
 - **`--version` / `-V`** reads `ntu_cool_materials.__version__`, which is derived from installed package metadata (`importlib.metadata`) — pyproject.toml is the single source of truth, never hardcode a version literal. `pick_main` intercepts `--version` before forwarding to the `pick` subparser.
 - **Package updates.** `pick` checks for a newer `get-class-material` in a background thread and waits up to two seconds for the result after setup checks. `doctor` checks when printing its header. `check_for_update` caches successful lookups for 24 hours by default. A failed lookup can reuse an older result and leaves the timestamp untouched. In an interactive `pick`, a released installation defaults to upgrading (`[Y/n]`). A detected editable installation requires explicit consent to switch to PyPI (`[y/N]`). On acceptance the CLI runs pip, checks the installed version, then relaunches the original arguments when the version check succeeds.

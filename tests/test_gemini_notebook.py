@@ -14,9 +14,9 @@ from unittest.mock import patch
 
 from ntu_cool_materials import cli
 from ntu_cool_materials.storage import sha256_file
-from ntu_cool_materials.notebooklm_journal import import_lock
-from ntu_cool_materials.notebooklm import (
-    STATE_NAME, NotebookLMError, build_import_plan, import_plan,
+from ntu_cool_materials.gemini_notebook_journal import import_lock, save_state
+from ntu_cool_materials.gemini_notebook import (
+    STATE_NAME, GeminiNotebookError, build_import_plan, import_plan,
     validate_notebook_url,
 )
 
@@ -58,7 +58,7 @@ class FakeAdapter:
             self.ready.pop(source_id, None)
 
 
-class NotebookLMTests(unittest.TestCase):
+class GeminiNotebookTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -89,6 +89,19 @@ class NotebookLMTests(unittest.TestCase):
         self.assertEqual({s.title for s in plan.sources}, {"week1 - lecture.md", "week2 - lecture.md"})
         self.assertIn(("week3/copy.md", "內容相同"), plan.skipped)
 
+    def test_legacy_announcement_entry_is_replaced_not_duplicated(self):
+        path = self.file("announcements/announcements.md", b"Old")
+        adapter = FakeAdapter()
+        adapter.restore_source_title = lambda source_id, title: adapter.ready.update({source_id: title}) or True
+        import_plan(build_import_plan(self.root), adapter)
+        state = json.loads((self.root / STATE_NAME).read_text(encoding="utf-8"))
+        for entry in state["notebooks"][URL]["sources"].values():
+            entry.pop("announcement_path")  # Journals written by older versions.
+        save_state(self.root / STATE_NAME, state)
+        path.write_bytes(b"New")
+        import_plan(build_import_plan(self.root), adapter)
+        self.assertEqual(list(adapter.ready.values()), ["announcements"])
+
     def test_sources_do_not_contain_digest_hash_in_titles(self):
         self.file("announcements/announcements.md", b"Announce")
         self.file("module1/2026_1 上課前.pdf", b"Pre")
@@ -105,7 +118,7 @@ class NotebookLMTests(unittest.TestCase):
         self.assertEqual(len(build_import_plan(self.root).sources), 1)
         plan = build_import_plan(self.root, include_media=False)
         self.assertEqual(len(plan.sources), 0)
-        self.assertIn("--notebooklm-no-media", dict(plan.skipped)["week1/video.mp4"])
+        self.assertIn("--gemini-notebook-no-media", dict(plan.skipped)["week1/video.mp4"])
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg tools required")
     def test_large_video_uploads_playable_numbered_parts_and_resumes(self):
@@ -119,9 +132,9 @@ class NotebookLMTests(unittest.TestCase):
         original = video.read_bytes()
         limit = len(original) // 2
         adapter = FakeAdapter()
-        with patch("ntu_cool_materials.notebooklm_plan.MAX_FILE_BYTES", limit):
+        with patch("ntu_cool_materials.gemini_notebook_plan.MAX_FILE_BYTES", limit):
             with contextlib.redirect_stdout(io.StringIO()) as progress, \
-                 patch("ntu_cool_materials.notebooklm_plan.subprocess.run", wraps=subprocess.run) as run:
+                 patch("ntu_cool_materials.gemini_notebook_plan.subprocess.run", wraps=subprocess.run) as run:
                 plan = build_import_plan(self.root)
             self.assertIn("正在分割 lecture.mp4", progress.getvalue())
             ffmpeg = [call.args[0] for call in run.call_args_list if call.args[0][0] == "ffmpeg"]
@@ -136,7 +149,7 @@ class NotebookLMTests(unittest.TestCase):
                      "-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"],
                     check=True, capture_output=True,
                 )
-            with self.assertRaises(NotebookLMError):
+            with self.assertRaises(GeminiNotebookError):
                 import_plan(plan, adapter, max_sources=len(plan.sources) - 1)
             self.assertFalse(adapter.calls)
             self.assertEqual(import_plan(plan, adapter).uploaded, len(plan.sources))
@@ -152,8 +165,8 @@ class NotebookLMTests(unittest.TestCase):
             check=True, capture_output=True,
         )
         limit = video.stat().st_size * 2 // 3
-        with patch("ntu_cool_materials.notebooklm_plan.MAX_FILE_BYTES", limit), \
-             patch("ntu_cool_materials.notebooklm_plan.subprocess.run", wraps=subprocess.run) as run:
+        with patch("ntu_cool_materials.gemini_notebook_plan.MAX_FILE_BYTES", limit), \
+             patch("ntu_cool_materials.gemini_notebook_plan.subprocess.run", wraps=subprocess.run) as run:
             plan = build_import_plan(self.root)
         self.assertGreaterEqual(len(plan.sources), 2, plan.skipped)
         ffmpeg = [call.args[0] for call in run.call_args_list if call.args[0][0] == "ffmpeg"]
@@ -169,21 +182,21 @@ class NotebookLMTests(unittest.TestCase):
     def test_cli_media_flags(self):
         from ntu_cool_materials.cli import _build_parser
         parser = _build_parser()
-        for argv, expected in ((["pick"], True), (["pick", "--notebooklm-no-media"], False),
+        for argv, expected in ((["pick"], True), (["pick", "--gemini-notebook-no-media"], False),
                                (["download-course", "--course-id", "1"], True),
-                               (["notebooklm", "--notebooklm-no-media"], False)):
-            self.assertIs(parser.parse_args(argv).notebooklm_include_media, expected)
+                               (["gemini-notebook", "--gemini-notebook-no-media"], False)):
+            self.assertIs(parser.parse_args(argv).gemini_notebook_include_media, expected)
 
     def test_large_files_are_not_hashed_or_uploaded(self):
         self.file(content=b"12345")
-        with patch("ntu_cool_materials.notebooklm_plan.MAX_FILE_BYTES", 4):
+        with patch("ntu_cool_materials.gemini_notebook_plan.MAX_FILE_BYTES", 4):
             self.assertFalse(build_import_plan(self.root).sources)
 
     def test_bad_urls_rejected_before_browser_use(self):
         for url in ("https://example.com/notebook/a", "http://notebooklm.google.com/notebook/a",
                     "https://notebooklm.google.com@evil.test/notebook/a",
                     "https://notebooklm.google.com:abc/notebook/a", "https://notebooklm.google.com/"):
-            with self.subTest(url=url), self.assertRaises(NotebookLMError):
+            with self.subTest(url=url), self.assertRaises(GeminiNotebookError):
                 validate_notebook_url(url)
         self.assertEqual(validate_notebook_url(URL + "?authuser=0#foo"), URL)
 
@@ -205,17 +218,17 @@ class NotebookLMTests(unittest.TestCase):
             with (
                 self.subTest(media=media),
                 patch.object(tempfile, "tempdir", str(scratch)),
-                patch("ntu_cool_materials.notebooklm_plan.MAX_FILE_BYTES", 8),
-                patch("ntu_cool_materials.notebooklm_plan._split_video", side_effect=split) as splitter,
-                patch("ntu_cool_materials.notebooklm_plan.sha256_file", wraps=sha256_file) as hash_file,
-                patch("ntu_cool_materials.notebooklm_api.convert_spreadsheets") as convert,
-                patch("ntu_cool_materials.notebooklm_api.NotebookLMAPIAdapter") as api,
+                patch("ntu_cool_materials.gemini_notebook_plan.MAX_FILE_BYTES", 8),
+                patch("ntu_cool_materials.gemini_notebook_plan._split_video", side_effect=split) as splitter,
+                patch("ntu_cool_materials.gemini_notebook_plan.sha256_file", wraps=sha256_file) as hash_file,
+                patch("ntu_cool_materials.gemini_notebook_api.convert_spreadsheets") as convert,
+                patch("ntu_cool_materials.gemini_notebook_api.GeminiNotebookAPIAdapter") as api,
                 patch.object(cli, "_secrets_dir", return_value=scratch / ".secrets"),
                 contextlib.redirect_stdout(io.StringIO()) as preview,
             ):
-                args = ["notebooklm", "--course-dir", str(self.root), "--dry-run"]
+                args = ["gemini-notebook", "--course-dir", str(self.root), "--dry-run"]
                 if not media:
-                    args.append("--notebooklm-no-media")
+                    args.append("--gemini-notebook-no-media")
                 self.assertEqual(cli.main(args), 0)
                 hashed_paths = [call.args[0] for call in hash_file.call_args_list]
                 self.assertIn(notes, hashed_paths)
@@ -229,8 +242,8 @@ class NotebookLMTests(unittest.TestCase):
 
     def test_dry_run_does_not_create_state_or_connect(self):
         self.file()
-        with patch("ntu_cool_materials.notebooklm_api.api_client_context") as connect:
-            self.assertEqual(cli.main(["notebooklm", "--course-dir", str(self.root), "--dry-run"]), 0)
+        with patch("ntu_cool_materials.gemini_notebook_api.api_client_context") as connect:
+            self.assertEqual(cli.main(["gemini-notebook", "--course-dir", str(self.root), "--dry-run"]), 0)
         connect.assert_not_called()
         self.assertFalse((self.root / STATE_NAME).exists())
 
@@ -250,13 +263,13 @@ class NotebookLMTests(unittest.TestCase):
         browser = FakeAdapter()
         browser.fail = True
         plan = build_import_plan(self.root)
-        with self.assertRaises(NotebookLMError) as caught:
+        with self.assertRaises(GeminiNotebookError) as caught:
             import_plan(plan, browser)
         self.assertNotIn("private-login", str(caught.exception))
         state = json.loads((self.root / STATE_NAME).read_text(encoding="utf-8"))
         self.assertEqual(state["notebooks"][URL]["sources"][plan.sources[0].digest]["status"], "pending")
         browser.fail = False
-        with self.assertRaises(NotebookLMError):
+        with self.assertRaises(GeminiNotebookError):
             import_plan(plan, browser)
         self.assertEqual(len(browser.calls), 1)
         # The server eventually finished; reconcile without reuploading.
@@ -287,7 +300,7 @@ class NotebookLMTests(unittest.TestCase):
         self.file()
         browser = FakeAdapter()
         browser.extra_sources = 50
-        with self.assertRaises(NotebookLMError):
+        with self.assertRaises(GeminiNotebookError):
             import_plan(build_import_plan(self.root), browser)
         self.assertEqual(browser.calls, [])
 
@@ -296,12 +309,12 @@ class NotebookLMTests(unittest.TestCase):
         state = self.root / STATE_NAME
         state.write_text("not json", encoding="utf-8")
         browser = FakeAdapter()
-        with self.assertRaises(NotebookLMError):
+        with self.assertRaises(GeminiNotebookError):
             import_plan(build_import_plan(self.root), browser)
         browser.open_calls.clear()
         state.unlink()
         (self.root / ".notebooklm-import.lock").touch()
-        with self.assertRaises(NotebookLMError):
+        with self.assertRaises(GeminiNotebookError):
             import_plan(build_import_plan(self.root), browser)
         self.assertEqual(browser.open_calls, [])
 
@@ -309,7 +322,7 @@ class NotebookLMTests(unittest.TestCase):
         script = (
             "import os, sys\n"
             "from pathlib import Path\n"
-            "from ntu_cool_materials.notebooklm_journal import import_lock\n"
+            "from ntu_cool_materials.gemini_notebook_journal import import_lock, save_state\n"
             "with import_lock(Path(sys.argv[1])):\n"
             "    print('locked', flush=True)\n"
             "    sys.stdin.read()\n"
@@ -321,7 +334,7 @@ class NotebookLMTests(unittest.TestCase):
         ) as worker:
             try:
                 self.assertEqual(worker.stdout.readline().strip(), "locked")
-                with self.assertRaises(NotebookLMError), import_lock(self.root):
+                with self.assertRaises(GeminiNotebookError), import_lock(self.root):
                     self.fail("An active import must hold the lock")
             finally:
                 worker.stdin.close()
@@ -336,30 +349,56 @@ class NotebookLMTests(unittest.TestCase):
         plan = build_import_plan(self.root)
         source.write_bytes(b"Changed after planning")
         browser = FakeAdapter()
-        with self.assertRaises(NotebookLMError):
+        with self.assertRaises(GeminiNotebookError):
             import_plan(plan, browser)
         self.assertEqual(browser.calls, [])
 
     def test_standalone_cli_dry_run_needs_no_canvas_auth(self):
         self.file()
-        self.assertEqual(cli.main(["notebooklm", "--course-dir", str(self.root), "--dry-run"]), 0)
-        self.assertEqual(cli.main(["notebooklm", "--course-dir", str(self.root / "missing"), "--dry-run"]), 1)
+        self.assertEqual(cli.main(["gemini-notebook", "--course-dir", str(self.root), "--dry-run"]), 0)
+        self.assertEqual(cli.main(["gemini-notebook", "--course-dir", str(self.root / "missing"), "--dry-run"]), 1)
 
     def test_download_cli_imports_returned_course_and_propagates_error(self):
         headers = self.file("headers.stub")
         args = cli._build_parser().parse_args(["download-course", "--course-id", "123",
-                                               "--headers-file", str(headers), "--notebooklm"])
+                                               "--headers-file", str(headers), "--gemini-notebook"])
         with patch.object(cli, "download_course", return_value=SimpleNamespace(course_dir=self.root)), \
-             patch.object(cli, "_cmd_notebooklm", return_value=1) as importer:
+             patch.object(cli, "_cmd_gemini_notebook", return_value=1) as importer:
             self.assertEqual(cli._cmd_download_course("https://cool.ntu.edu.tw", args), 1)
             importer.assert_called_once_with(self.root, args)
 
     def test_download_without_flag_keeps_import_disabled(self):
         headers = self.file("headers.stub")
         args = cli._build_parser().parse_args(["download-course", "--course-id", "123", "--headers-file", str(headers)])
-        with patch.object(cli, "download_course"), patch.object(cli, "_cmd_notebooklm") as importer:
+        with patch.object(cli, "download_course"), patch.object(cli, "_cmd_gemini_notebook") as importer:
             self.assertEqual(cli._cmd_download_course("https://cool.ntu.edu.tw", args), 0)
             importer.assert_not_called()
+
+    def test_legacy_notebooklm_cli_aliases_remain_supported(self):
+        self.file()
+        self.assertEqual(cli.main(["notebooklm", "--course-dir", str(self.root), "--dry-run"]), 0)
+        parser = cli._build_parser()
+        legacy = parser.parse_args([
+            "pick", "--notebooklm", "--notebooklm-url", URL,
+            "--notebooklm-storage", "auth.json", "--notebooklm-no-media",
+            "--notebooklm-max-sources", "12",
+        ])
+        modern = parser.parse_args([
+            "pick", "--gemini-notebook", "--gemini-notebook-url", URL,
+            "--gemini-notebook-storage", "auth.json", "--gemini-notebook-no-media",
+            "--gemini-notebook-max-sources", "12",
+        ])
+        for attr in (
+            "gemini_notebook", "no_gemini_notebook", "gemini_notebook_url",
+            "gemini_notebook_storage", "gemini_notebook_include_media", "gemini_notebook_max_sources",
+        ):
+            self.assertEqual(getattr(legacy, attr), getattr(modern, attr))
+        self.assertTrue(parser.parse_args(["pick", "--no-notebooklm"]).no_gemini_notebook)
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                cli.main(["pick", "--gemini-notebook-url", URL, "--no-notebooklm"])
+            with self.assertRaises(SystemExit):
+                cli.main(["pick", "--notebooklm", "--no-gemini-notebook"])
 
 
 if __name__ == "__main__":

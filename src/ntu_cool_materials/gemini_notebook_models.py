@@ -1,4 +1,4 @@
-"""NotebookLM source, plan and adapter types and their validation rules."""
+"""Gemini Notebook source, plan and adapter types and their validation rules."""
 from __future__ import annotations
 
 import re
@@ -17,7 +17,7 @@ SYLLABUS_PATHS = {
 }
 
 
-class NotebookLMError(RuntimeError):
+class GeminiNotebookError(RuntimeError):
     pass
 
 
@@ -77,13 +77,13 @@ def validate_notebook_url(value: str) -> str:
         parsed = urlsplit(value.strip())
         port = parsed.port
     except ValueError as exc:
-        raise NotebookLMError(t("NotebookLM 網址格式不正確。", "Malformed NotebookLM URL.")) from exc
+        raise GeminiNotebookError(t("Gemini Notebook 網址格式不正確。", "Malformed Gemini Notebook URL.")) from exc
     if (parsed.scheme != "https" or parsed.hostname not in
             {"notebooklm.google.com", "notebook.google.com"}
             or parsed.username or parsed.password or port
             or not re.fullmatch(r"/notebook/[A-Za-z0-9_-]+/?", parsed.path)):
-        raise NotebookLMError(t("請提供 NotebookLM 筆記本的 https 網址（/notebook/…）。",
-                                "Give the https URL of a NotebookLM notebook (/notebook/…)."))
+        raise GeminiNotebookError(t("請提供 Gemini Notebook 筆記本的 https 網址（/notebook/…）。",
+                                    "Give the https URL of a Gemini Notebook notebook (/notebook/…)."))
     # Strip tracking/account query strings; never persist authentication URLs.
     return f"https://{parsed.hostname}{parsed.path.rstrip('/')}"
 

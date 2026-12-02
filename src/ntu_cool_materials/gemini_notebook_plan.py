@@ -1,4 +1,4 @@
-"""Build local NotebookLM import plans and prepare temporary video parts."""
+"""Build local Gemini Notebook import plans and prepare temporary video parts."""
 from __future__ import annotations
 
 import math
@@ -12,12 +12,12 @@ from pathlib import Path
 
 from .core.naming import sanitize_component
 from .i18n import t
-from .notebooklm_models import ANNOUNCEMENT_PATHS, ImportPlan, NotebookLMError, Source
+from .gemini_notebook_models import ANNOUNCEMENT_PATHS, GeminiNotebookError, ImportPlan, Source
 from .spinner import spinner
 from .storage import sha256_file
 
 
-DOCUMENT_TYPES = {".pdf", ".txt", ".md", ".docx", ".pptx", ".csv", ".epub"}
+DOCUMENT_TYPES = {".pdf", ".txt", ".md", ".docx", ".pptx", ".epub"}
 MEDIA_TYPES = {".mp3", ".wav", ".m4a", ".mp4", ".aac", ".ogg", ".opus"}
 MAX_FILE_BYTES = 200_000_000
 
@@ -67,17 +67,17 @@ def build_import_plan(course_dir: Path, *, include_media: bool = True) -> Import
     """Scan and hash candidates, preparing temporary parts for oversized MP4s."""
     root = course_dir.expanduser().resolve()
     if not root.is_dir():
-        raise NotebookLMError(t("教材資料夾不存在；請指定一門課的資料夾。",
-                                "The materials folder doesn't exist; point at one course's folder."))
-    print(t(f"NotebookLM：正在掃描並準備教材（{root.name}）…",
-            f"NotebookLM: scanning and preparing materials ({root.name})…"), flush=True)
+        raise GeminiNotebookError(t("教材資料夾不存在；請指定一門課的資料夾。",
+                                    "The materials folder doesn't exist; point at one course's folder."))
+    print(t(f"Gemini Notebook：正在掃描並準備教材（{root.name}）…",
+            f"Gemini Notebook: scanning and preparing materials ({root.name})…"), flush=True)
     plan = ImportPlan(root)
     allowed = DOCUMENT_TYPES | (MEDIA_TYPES if include_media else set())
     seen: set[str] = set()
     used_titles: set[str] = set()
     def fail_scan(exc):
-        raise NotebookLMError(t("無法讀取教材資料夾，請檢查檔案存取權。",
-                                "Can't read the materials folder; check file permissions.")) from exc
+        raise GeminiNotebookError(t("無法讀取教材資料夾，請檢查檔案存取權。",
+                                    "Can't read the materials folder; check file permissions.")) from exc
 
     for directory, dirs, files in os.walk(root, followlinks=False, onerror=fail_scan):
         dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d != "metadata"
@@ -93,9 +93,9 @@ def build_import_plan(course_dir: Path, *, include_media: bool = True) -> Import
                 plan.skipped.append((relative, t("連結檔案", "link")))
                 continue
             if path.suffix.lower() not in allowed:
-                reason = (t("已用 --notebooklm-no-media 略過影音檔", "media skipped by --notebooklm-no-media")
+                reason = (t("已用 --gemini-notebook-no-media 略過影音檔", "media skipped by --gemini-notebook-no-media")
                           if path.suffix.lower() in MEDIA_TYPES
-                          else t("NotebookLM 不支援的格式", "format NotebookLM doesn't support"))
+                          else t("Gemini Notebook 不支援的格式", "format Gemini Notebook doesn't support"))
                 plan.skipped.append((relative, reason))
                 continue
             size = path.stat().st_size

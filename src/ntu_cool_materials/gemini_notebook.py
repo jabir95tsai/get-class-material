@@ -7,13 +7,13 @@ from dataclasses import replace
 from pathlib import Path
 
 from .i18n import t
-from .notebooklm_journal import STATE_NAME, import_lock, read_state, save_state
-from .notebooklm_models import (
-    ANNOUNCEMENT_PATHS, SYLLABUS_PATHS, ImportPlan, ImportResult, NotebookAdapter, NotebookLMError,
+from .gemini_notebook_journal import STATE_NAME, import_lock, read_state, save_state
+from .gemini_notebook_models import (
+    ANNOUNCEMENT_PATHS, SYLLABUS_PATHS, GeminiNotebookError, ImportPlan, ImportResult, NotebookAdapter,
     Source, is_announcement_title as is_announcement_title,
     strip_legacy_hash as strip_legacy_hash, upload_title_matches, validate_notebook_url,
 )
-from .notebooklm_plan import (
+from .gemini_notebook_plan import (
     DOCUMENT_TYPES as DOCUMENT_TYPES,
     MAX_FILE_BYTES as MAX_FILE_BYTES,
     MEDIA_TYPES as MEDIA_TYPES,
@@ -25,9 +25,14 @@ from .storage import sha256_file
 
 def _superseded_sources(record: dict, source: Source) -> dict[str, str]:
     field = "syllabus_path" if source.relative_path in SYLLABUS_PATHS else "announcement_path"
+    # Legacy journal entries lack announcement_path; their title still marks them as announcements.
+    legacy = field == "announcement_path" and source.relative_path in ANNOUNCEMENT_PATHS
     return {
         digest: entry["source_id"] for digest, entry in record.items()
-        if entry.get(field) == source.relative_path and digest != source.digest
+        if (entry.get(field) == source.relative_path
+            or (legacy and field not in entry and "syllabus_path" not in entry
+                and is_announcement_title(entry.get("title", ""))))
+        and digest != source.digest
         and entry.get("status") == "complete" and entry.get("source_id")
     }
 
@@ -57,7 +62,7 @@ def reconcile_legacy_sources(plan, record, ready, adapter):
 def import_plan(plan: ImportPlan, adapter: NotebookAdapter, *, notebook_url: str | None = None,
                 max_sources: int = 50) -> ImportResult:
     if max_sources < 1:
-        raise NotebookLMError(t("來源上限必須大於零。", "The source limit must be greater than zero."))
+        raise GeminiNotebookError(t("來源上限必須大於零。", "The source limit must be greater than zero."))
     if not plan.sources:
         return ImportResult()
     if notebook_url:
@@ -111,8 +116,8 @@ def import_plan(plan: ImportPlan, adapter: NotebookAdapter, *, notebook_url: str
                     ready[source_id] = previous["title"]
                     used_titles.add(previous["title"])
                 elif exists:
-                    raise NotebookLMError(t(f"先前上傳結果不明：{source.relative_path}。遠端有可能對應的來源，已保留 pending 紀錄。",
-                                            f"Earlier upload not verified: {source.relative_path}. A possible remote match exists; kept the pending record."))
+                    raise GeminiNotebookError(t(f"先前上傳結果不明：{source.relative_path}。遠端有可能對應的來源，已保留 pending 紀錄。",
+                                                f"Earlier upload not verified: {source.relative_path}. A possible remote match exists; kept the pending record."))
             if source_id in ready and (previous["status"] == "complete"
                                        or upload_title_matches(previous["title"], ready[source_id])):
                 previous.update(title=ready[source_id], status="complete")
@@ -137,15 +142,15 @@ def import_plan(plan: ImportPlan, adapter: NotebookAdapter, *, notebook_url: str
         for source in confirmed:
             remove_superseded(source)
         current_count = adapter.source_count()
-        print(t(f"NotebookLM 來源：目前 {current_count}/{max_sources}，待上傳 {len(pending)}。",
-                f"NotebookLM sources: {current_count}/{max_sources} now, {len(pending)} pending upload."))
+        print(t(f"Gemini Notebook 來源：目前 {current_count}/{max_sources}，待上傳 {len(pending)}。",
+                f"Gemini Notebook sources: {current_count}/{max_sources} now, {len(pending)} pending upload."))
         pending.sort(key=lambda source: not _superseded_sources(record, source))
         remaining_ready_ids = set(ready)
         projected_count = current_count
         for source in pending:
             if projected_count >= max_sources:
-                raise NotebookLMError(t("來源數將超過設定上限。須有足夠空位先上傳新版，才能移除舊公告。",
-                                        "This would exceed the source limit. Free space to upload new sources before old announcements are removed."))
+                raise GeminiNotebookError(t("來源數將超過設定上限。須有足夠空位先上傳新版，才能移除舊公告。",
+                                            "This would exceed the source limit. Free space to upload new sources before old announcements are removed."))
             retiring = remaining_ready_ids.intersection(_superseded_sources(record, source).values())
             projected_count += 1 - len(retiring)
             remaining_ready_ids.difference_update(retiring)
@@ -156,8 +161,8 @@ def import_plan(plan: ImportPlan, adapter: NotebookAdapter, *, notebook_url: str
                 staged = Path(tmp) / staged_name
                 shutil.copyfile(source.path, staged)
                 if sha256_file(staged) != (source.content_digest or source.digest):
-                    raise NotebookLMError(t(f"檔案已變動，請重新執行：{source.relative_path}",
-                                            f"File changed; run again: {source.relative_path}"))
+                    raise GeminiNotebookError(t(f"檔案已變動，請重新執行：{source.relative_path}",
+                                                f"File changed; run again: {source.relative_path}"))
                 entry = {"title": source.title, "status": "pending"}
                 if source.relative_path in ANNOUNCEMENT_PATHS:
                     entry["announcement_path"] = source.relative_path
@@ -175,10 +180,10 @@ def import_plan(plan: ImportPlan, adapter: NotebookAdapter, *, notebook_url: str
                         adapter.upload(staged, source.title, on_created=remember_source_id)
                 except Exception as exc:
                     # Do not include transport exception text: it may contain session URLs.
-                    raise NotebookLMError(t(f"上傳尚未確認完成：{source.relative_path}。"
-                                            "已保留 pending 紀錄，請檢查 NotebookLM 後再執行。",
-                                            f"Upload not confirmed: {source.relative_path}. The pending "
-                                            "record was kept; check NotebookLM, then run again.")) from exc
+                    raise GeminiNotebookError(t(f"上傳尚未確認完成：{source.relative_path}。"
+                                                "已保留 pending 紀錄，請檢查 Gemini Notebook 後再執行。",
+                                                f"Upload not confirmed: {source.relative_path}. The pending "
+                                                "record was kept; check Gemini Notebook, then run again.")) from exc
                 entry["status"] = "complete"
                 save_state(path, state)
                 if "announcement_path" in entry or "syllabus_path" in entry:
