@@ -438,15 +438,21 @@ class APITests(unittest.TestCase):
             self.assertNotIn("API 登入已驗證", output.getvalue())
 
     def test_interactive_select_existing_notebook(self):
-        with self.adapter(interactive=True) as adapter, patch("builtins.input", return_value="1"):
+        with self.adapter(interactive=True) as adapter, patch("builtins.input", side_effect=["3", "1"]):
             result = import_plan(self.plan, adapter)
             self.assertEqual(result.notebook_url, "https://notebook.google.com/notebook/owned")
             self.assertEqual(self.api.created, 0)
             self.assertEqual(self.api.uploads, 1)
 
 
+    def test_interactive_default_is_last_import(self):
+        with self.adapter(interactive=True) as adapter, patch("builtins.input", return_value=""):
+            result = import_plan(self.plan, adapter, notebook_url=URL)
+            self.assertEqual(result.notebook_url, URL)
+            self.assertEqual(self.api.created, 0)
+
     def test_interactive_select_create_new_notebook(self):
-        with self.adapter(interactive=True) as adapter, patch("builtins.input", return_value="0"):
+        with self.adapter(interactive=True) as adapter, patch("builtins.input", return_value="1"):
             result = import_plan(self.plan, adapter)
             self.assertEqual(result.notebook_url, "https://notebook.google.com/notebook/new")
             self.assertEqual(self.api.created, 1)

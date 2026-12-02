@@ -284,21 +284,29 @@ class GeminiNotebookAPIAdapter:
                                             "That notebook isn't among this account's own notebooks; stopped. Check the signed-in account and the URL."))
         elif self.interactive and owned:
             print(t("\n選擇 Gemini Notebook 匯入目標：", "\nPick the Gemini Notebook target:"))
-            print(t(f"0) [新增] 建立新的課程筆記本（名稱：{title}）", f"0) [new] Create a course notebook (name: {title})"))
-            default_choice = "0"
-            for i, notebook in enumerate(owned, 1):
-                is_previous = bool(url and validate_notebook_url(url).rsplit("/", 1)[-1] == notebook.id)
-                tag = t(" ★ (上次匯入)", " ★ (last import)") if is_previous else ""
-                if is_previous:
-                    default_choice = str(i)
-                print(f"{i}) {notebook.title}{tag}")
-            prompt = t(f"請選擇 [0-{len(owned)}，預設 {default_choice}]（q 取消）：",
-                       f"Choose [0-{len(owned)}, default {default_choice}] (q to cancel): ")
-            answer = console.choose(prompt, {str(i) for i in range(len(owned) + 1)}, default_choice)
+            previous_id = validate_notebook_url(url).rsplit("/", 1)[-1] if url else None
+            previous = next((n for n in owned if n.id == previous_id), None)
+            print(t(f"1) [新增] 建立新的課程筆記本（名稱：{title}）", f"1) [new] Create a course notebook (name: {title})"))
+            if previous:
+                print(t(f"2) ★ 匯入上次的筆記本：{previous.title}", f"2) ★ Last import: {previous.title}"))
+            print(t("3) 其他筆記本…", "3) Other notebook…"))
+            choices = {"1", "2", "3"} if previous else {"1", "3"}
+            default_choice = "2" if previous else "1"
+            answer = console.choose(t(f"請選擇 [{'/'.join(sorted(choices))}，預設 {default_choice}]（q 取消）：",
+                                      f"Choose [{'/'.join(sorted(choices))}, default {default_choice}] (q to cancel): "),
+                                    choices, default_choice)
+            if answer == "2":
+                chosen = previous
+            elif answer == "3":
+                for i, notebook in enumerate(owned, 1):
+                    print(f"{i}) {notebook.title}")
+                answer = console.choose(t(f"請選擇筆記本 [1-{len(owned)}]（q 取消）：",
+                                          f"Choose a notebook [1-{len(owned)}] (q to cancel): "),
+                                        {str(i) for i in range(1, len(owned) + 1)}, "")
+                if answer != "q":
+                    chosen = owned[int(answer) - 1]
             if answer == "q":
                 raise GeminiNotebookError(t("已取消匯入。", "Import cancelled."))
-            if answer != "0":
-                chosen = owned[int(answer) - 1]
             target = chosen.title if chosen else title
             print(t(f"已選定匯入目標：{target}（{'已有筆記本' if chosen else '建立新筆記本'}）",
                     f"Import target: {target} ({'existing notebook' if chosen else 'new notebook'})"))
