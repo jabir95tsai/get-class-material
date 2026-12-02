@@ -71,19 +71,19 @@ def main(argv: list[str] | None = None) -> int:
     if getattr(args, "lang", None):
         set_lang(args.lang)
 
-    if hasattr(args, "notebooklm_max_sources"):
-        if args.notebooklm_max_sources is not None and args.notebooklm_max_sources < 1:
-            parser.error("--notebooklm-max-sources must be greater than zero")
-        if args.notebooklm_url:
-            if getattr(args, "no_notebooklm", False):
-                parser.error("--notebooklm-url cannot be combined with --no-notebooklm")
-            from .notebooklm_models import NotebookLMError, validate_notebook_url
+    if hasattr(args, "gemini_notebook_max_sources"):
+        if args.gemini_notebook_max_sources is not None and args.gemini_notebook_max_sources < 1:
+            parser.error("--gemini-notebook-max-sources must be greater than zero")
+        if args.gemini_notebook_url:
+            if getattr(args, "no_gemini_notebook", False):
+                parser.error("--gemini-notebook-url cannot be combined with --no-gemini-notebook")
+            from .gemini_notebook_models import GeminiNotebookError, validate_notebook_url
             try:
-                args.notebooklm_url = validate_notebook_url(args.notebooklm_url)
-            except NotebookLMError as exc:
+                args.gemini_notebook_url = validate_notebook_url(args.gemini_notebook_url)
+            except GeminiNotebookError as exc:
                 parser.error(str(exc))
             if args.command in {"pick", "download-course"}:
-                args.notebooklm = True
+                args.gemini_notebook = True
 
     base_url = args.base_url or os.environ.get("NTU_COOL_BASE_URL") or DEFAULT_BASE_URL
 
@@ -120,9 +120,9 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_download_course(base_url, args)
         if args.command == "pick":
             return _cmd_pick(base_url, args)
-        if args.command == "notebooklm":
+        if args.command in {"gemini-notebook", "notebooklm"}:
             if args.course_id:
-                from .notebooklm_flow import resolve_course_folder
+                from .gemini_notebook_flow import resolve_course_folder
                 try:
                     folder = resolve_course_folder(_resolve_output_dir(args.out), args.course_id)
                 except RuntimeError as exc:
@@ -130,7 +130,7 @@ def main(argv: list[str] | None = None) -> int:
                     return 1
             else:
                 folder = Path(args.course_dir) if args.course_dir else None
-            return _cmd_notebooklm(folder, args)
+            return _cmd_gemini_notebook(folder, args)
         if args.command == "doctor":
             return run_doctor(
                 headers_path=Path(args.headers_file),
@@ -305,7 +305,11 @@ def _build_parser() -> argparse.ArgumentParser:
     course.add_argument("--skip-youtube", action="store_true")
     course.add_argument("--skip-cool-videos", action="store_true")
 
-    notebook = subparsers.add_parser("notebooklm", help="Import an existing course folder into personal NotebookLM.")
+    notebook = subparsers.add_parser(
+        "gemini-notebook",
+        aliases=["notebooklm"],
+        help="Import an existing course folder into personal Gemini Notebook.",
+    )
     notebook_course = notebook.add_mutually_exclusive_group()
     notebook_course.add_argument("--course-dir", help="One course folder; omit to open the interactive course picker.")
     notebook_course.add_argument("--course-id", help="Import exactly one downloaded course by ID without any selection prompts.")
@@ -316,18 +320,20 @@ def _build_parser() -> argparse.ArgumentParser:
     notebook_mode.add_argument("--verify-only", action="store_true", help="Read-only API check of remote sources and local journal; never upload or create notebooks.")
     for target in (pick, course, notebook):
         if target is not notebook:
-            nlm_mode = target.add_mutually_exclusive_group()
-            nlm_mode.add_argument("--notebooklm", action="store_true", help="Import course documents after downloading.")
-            nlm_mode.add_argument("--no-notebooklm", action="store_true", help="Skip the NotebookLM offer after downloading.")
-        target.add_argument("--notebooklm-url", default=None,
+            import_mode = target.add_mutually_exclusive_group()
+            import_mode.add_argument("--gemini-notebook", "--notebooklm", dest="gemini_notebook", action="store_true",
+                                     help="Import course documents after downloading.")
+            import_mode.add_argument("--no-gemini-notebook", "--no-notebooklm", dest="no_gemini_notebook", action="store_true",
+                                     help="Skip the Gemini Notebook offer after downloading.")
+        target.add_argument("--gemini-notebook-url", "--notebooklm-url", dest="gemini_notebook_url", default=None,
                             help="Existing notebook URL; otherwise reuse the course mapping or create a notebook.")
-        target.add_argument("--notebooklm-storage", default=None,
-                            help="API storage_state.json path; otherwise use NOTEBOOKLM_HOME / notebooklm profile settings.")
-        target.add_argument("--notebooklm-no-media", dest="notebooklm_include_media", action="store_false",
+        target.add_argument("--gemini-notebook-storage", "--notebooklm-storage", dest="gemini_notebook_storage", default=None,
+                            help="API storage_state.json path; otherwise use NOTEBOOKLM_HOME / notebooklm-py profile settings.")
+        target.add_argument("--gemini-notebook-no-media", "--notebooklm-no-media", dest="gemini_notebook_include_media", action="store_false",
                             help="Skip local audio/video files (imported by default).")
         target.add_argument("--show-skipped", action="store_true",
-                            help="List skipped NotebookLM files by reason (default: show only the count).")
-        target.add_argument("--notebooklm-max-sources", type=int,
+                            help="List skipped Gemini Notebook files by reason (default: show only the count).")
+        target.add_argument("--gemini-notebook-max-sources", "--notebooklm-max-sources", dest="gemini_notebook_max_sources", type=int,
                             help="Override the detected sources-per-notebook limit (fallback: 50).")
 
     for target in (course, notebook):
@@ -768,31 +774,31 @@ def _cmd_pick(base_url: str, args: argparse.Namespace) -> int:
             "NTU COOL login complete; the login window has been closed.",
         ))
 
-    def _import_notebooklm(course_dir: Path) -> None:
-        nonlocal notebooklm_failed
-        if _cmd_notebooklm(course_dir, args):
-            notebooklm_failed = True
+    def _import_gemini_notebook(course_dir: Path) -> None:
+        nonlocal gemini_notebook_failed
+        if _cmd_gemini_notebook(course_dir, args):
+            gemini_notebook_failed = True
 
-    def _notebooklm_prompt_enabled() -> bool:
-        nonlocal notebooklm_hint_shown
-        if getattr(args, "no_notebooklm", False) or not console.stdin_is_interactive():
+    def _gemini_notebook_prompt_enabled() -> bool:
+        nonlocal gemini_notebook_hint_shown
+        if getattr(args, "no_gemini_notebook", False) or not console.stdin_is_interactive():
             return False
-        from .notebooklm_api import api_available, install_hint
+        from .gemini_notebook_api import api_available, install_hint
         if api_available():
             return True
         # Offering an import that can only fail is worse than not asking.
-        if not notebooklm_hint_shown:
-            notebooklm_hint_shown = True
+        if not gemini_notebook_hint_shown:
+            gemini_notebook_hint_shown = True
             print(t(
-                "\n提示：安裝 notebooklm-py 後，下載完成時可直接匯入 NotebookLM：\n",
-                "\nTip: install notebooklm-py to import into NotebookLM after downloading:\n",
+                "\n提示：安裝 notebooklm-py 後，下載完成時可直接匯入 Gemini Notebook：\n",
+                "\nTip: install notebooklm-py to import into Gemini Notebook after downloading:\n",
             ) + install_hint())
         return False
 
-    def _run_download(course: dict[str, Any], *, offer_notebooklm: bool = True) -> bool:
+    def _run_download(course: dict[str, Any], *, offer_gemini_notebook: bool = True) -> bool:
         """Download one course. Any course folder produced (even with some
         failed items) is recorded in `course_dirs` so a batch can offer the
-        NotebookLM import once at the end instead of per course."""
+        Gemini Notebook import once at the end instead of per course."""
         nonlocal client
         course_id = str(course["id"])
         course_dirs.pop(course_id, None)
@@ -824,21 +830,21 @@ def _cmd_pick(base_url: str, args: argparse.Namespace) -> int:
             successful = getattr(plan, "stats", None) is None or plan.stats.successful
             course_dirs[course_id] = plan.course_dir
             # A few failed items (e.g. one unavailable YouTube video) must not
-            # hide the NotebookLM offer: the rest of the materials are on disk.
-            if offer_notebooklm:
-                if getattr(args, "notebooklm", False):
-                    _import_notebooklm(plan.course_dir)
-                elif _notebooklm_prompt_enabled():
-                    if console.choose(t("\n要將這門課匯入 NotebookLM 嗎？[y/N]：",
-                                        "\nImport this course into NotebookLM? [y/N]: "), {"y", "n"}, "n") == "y":
-                        _import_notebooklm(plan.course_dir)
+            # hide the Gemini Notebook offer: the rest of the materials are on disk.
+            if offer_gemini_notebook:
+                if getattr(args, "gemini_notebook", False):
+                    _import_gemini_notebook(plan.course_dir)
+                elif _gemini_notebook_prompt_enabled():
+                    if console.choose(t("\n要將這門課匯入 Gemini Notebook 嗎？[y/N]：",
+                                        "\nImport this course into Gemini Notebook? [y/N]: "), {"y", "n"}, "n") == "y":
+                        _import_gemini_notebook(plan.course_dir)
             return successful
         except (RuntimeError, OSError, ValueError) as exc:
             print(t(f"下載失敗: {exc}", f"download failed: {exc}"))
             return False
 
-    notebooklm_failed = False
-    notebooklm_hint_shown = False
+    gemini_notebook_failed = False
+    gemini_notebook_hint_shown = False
     course_dirs: dict[str, Path] = {}
     n = len(courses)
     downloaded_in_session: set[str] = set()
@@ -847,7 +853,7 @@ def _cmd_pick(base_url: str, args: argparse.Namespace) -> int:
     def _quit(_message: str = "") -> int:
         if not args.keep_terminal:
             _close_parent_terminal_on_quit()
-        return 1 if notebooklm_failed or failed_courses else 0
+        return 1 if gemini_notebook_failed or failed_courses else 0
 
     def _print_course_list() -> None:
         print(t(
@@ -874,13 +880,13 @@ def _cmd_pick(base_url: str, args: argparse.Namespace) -> int:
         return ans in {"y", "yes"}
 
     def _wrap_download(course: dict[str, Any], *, force: bool = False,
-                       offer_notebooklm: bool = True) -> bool:
+                       offer_gemini_notebook: bool = True) -> bool:
         """Returns False only when the user declined a re-download."""
         if not force and str(course.get("id")) in downloaded_in_session:
             if not _confirm_redownload(course):
                 return False
         cid = str(course["id"])
-        if _run_download(course, offer_notebooklm=offer_notebooklm):
+        if _run_download(course, offer_gemini_notebook=offer_gemini_notebook):
             downloaded_in_session.add(cid)
             failed_courses.discard(cid)
         else:
@@ -888,16 +894,16 @@ def _cmd_pick(base_url: str, args: argparse.Namespace) -> int:
             downloaded_in_session.discard(cid)
         return True
 
-    def _offer_notebooklm_batch(targets: list[dict[str, Any]]) -> None:
+    def _offer_gemini_notebook_batch(targets: list[dict[str, Any]]) -> None:
         """After a multi-course batch, ask once which courses to import."""
         ready = [c for c in targets if str(c["id"]) in course_dirs]
         if not ready:
             return
-        if getattr(args, "notebooklm", False):
+        if getattr(args, "gemini_notebook", False):
             for course in ready:
-                _import_notebooklm(course_dirs[str(course["id"])])
+                _import_gemini_notebook(course_dirs[str(course["id"])])
             return
-        if not _notebooklm_prompt_enabled():
+        if not _gemini_notebook_prompt_enabled():
             return
         print(t("\n已下載的課程:\n", "\nDownloaded courses:\n"))
         for i, course in enumerate(ready, 1):
@@ -905,8 +911,8 @@ def _cmd_pick(base_url: str, args: argparse.Namespace) -> int:
         while True:
             try:
                 raw = input(t(
-                    f"\n要將哪些課程匯入 NotebookLM? (1-{len(ready)} 可空格多選, a = 全部, 直接 Enter = 不匯入)\n> ",
-                    f"\nImport which courses into NotebookLM? (1-{len(ready)} space-separated, a = all, Enter = none)\n> ",
+                    f"\n要將哪些課程匯入 Gemini Notebook? (1-{len(ready)} 可空格多選, a = 全部, 直接 Enter = 不匯入)\n> ",
+                    f"\nImport which courses into Gemini Notebook? (1-{len(ready)} space-separated, a = all, Enter = none)\n> ",
                 )).strip().lower()
             except (EOFError, KeyboardInterrupt):
                 return
@@ -924,8 +930,8 @@ def _cmd_pick(base_url: str, args: argparse.Namespace) -> int:
                 f"Invalid choice: {raw!r}. Enter 1-{len(ready)} (space-separated OK), a, or Enter.",
             ))
         for i, course in enumerate(chosen, 1):
-            print(f"\n=========== NotebookLM [{i}/{len(chosen)}] {_course_label(course)} ===========")
-            _import_notebooklm(course_dirs[str(course["id"])])
+            print(f"\n=========== Gemini Notebook [{i}/{len(chosen)}] {_course_label(course)} ===========")
+            _import_gemini_notebook(course_dirs[str(course["id"])])
 
     class _UserQuit(Exception):
         """Leave the course picker when a selection menu receives a quit request."""
@@ -1071,9 +1077,9 @@ def _cmd_pick(base_url: str, args: argparse.Namespace) -> int:
             ran: list[dict[str, Any]] = []
             for i, course in enumerate(targets, 1):
                 print(f"\n=========== [{i}/{len(targets)}] ===========")
-                if _wrap_download(course, offer_notebooklm=False):
+                if _wrap_download(course, offer_gemini_notebook=False):
                     ran.append(course)
-            _offer_notebooklm_batch(ran)
+            _offer_gemini_notebook_batch(ran)
         else:
             _wrap_download(targets[0])
 
@@ -1159,30 +1165,30 @@ def _cmd_download_course(base_url: str, args: argparse.Namespace) -> int:
         result = 0 if getattr(plan, "stats", None) is None or plan.stats.successful else 1
         # Like `pick`, one failed item (e.g. a private YouTube video) must not
         # block importing everything else that did download.
-        if getattr(args, "notebooklm", False):
-            result = max(result, _cmd_notebooklm(plan.course_dir, args))
+        if getattr(args, "gemini_notebook", False):
+            result = max(result, _cmd_gemini_notebook(plan.course_dir, args))
         return result
     except RuntimeError as exc:
         print(f"download-course aborted: {exc}")
         return 1
 
 
-def _cmd_notebooklm(course_dir: Path | None, args: argparse.Namespace, *, guided: bool = False) -> int:
+def _cmd_gemini_notebook(course_dir: Path | None, args: argparse.Namespace, *, guided: bool = False) -> int:
     try:
-        from .notebooklm_flow import guided_import, select_course_folder
-        from .notebooklm_api import run_api_import
+        from .gemini_notebook_flow import guided_import, select_course_folder
+        from .gemini_notebook_api import run_api_import
         if course_dir is None:
             course_dir = select_course_folder(_resolve_output_dir(args.out))
             if course_dir is None:
                 return 0
             # Explicit preview/check modes are respected after folder selection.
             guided = not (getattr(args, "dry_run", False) or getattr(args, "verify_only", False))
-        storage = Path(args.notebooklm_storage) if getattr(args, "notebooklm_storage", None) else None
+        storage = Path(args.gemini_notebook_storage) if getattr(args, "gemini_notebook_storage", None) else None
         if guided or getattr(args, "guide", False):
             return guided_import(
-                course_dir, notebook_url=args.notebooklm_url,
-                include_media=args.notebooklm_include_media,
-                max_sources=args.notebooklm_max_sources, storage_path=storage,
+                course_dir, notebook_url=args.gemini_notebook_url,
+                include_media=args.gemini_notebook_include_media,
+                max_sources=args.gemini_notebook_max_sources, storage_path=storage,
                 show_skipped=args.show_skipped,
             )
         is_interactive = (
@@ -1190,24 +1196,24 @@ def _cmd_notebooklm(course_dir: Path | None, args: argparse.Namespace, *, guided
             and not getattr(args, "headless", False)
             and not getattr(args, "dry_run", False)
             and not getattr(args, "verify_only", False)
-            and not getattr(args, "notebooklm_url", None)
+            and not getattr(args, "gemini_notebook_url", None)
         )
-        run_api_import(course_dir, notebook_url=args.notebooklm_url,
-                       include_media=args.notebooklm_include_media,
-                       max_sources=args.notebooklm_max_sources,
+        run_api_import(course_dir, notebook_url=args.gemini_notebook_url,
+                       include_media=args.gemini_notebook_include_media,
+                       max_sources=args.gemini_notebook_max_sources,
                        dry_run=getattr(args, "dry_run", False),
                        verify_only=getattr(args, "verify_only", False),
                        storage_path=storage, interactive=is_interactive, show_skipped=args.show_skipped)
         return 0
     except (RuntimeError, OSError, ValueError) as exc:
         # Only our own errors are safe to show; library errors may carry login URLs.
-        from .notebooklm_models import NotebookLMError
-        detail = str(exc) if isinstance(exc, NotebookLMError) else t(
-            "本機檔案或 NotebookLM 連線失敗，請確認路徑和登入狀態。",
-            "A local file or the NotebookLM connection failed; check the path and your login.")
-        print(t(f"NotebookLM 匯入未完成：{detail}", f"NotebookLM import incomplete: {detail}"))
+        from .gemini_notebook_models import GeminiNotebookError
+        detail = str(exc) if isinstance(exc, GeminiNotebookError) else t(
+            "本機檔案或 Gemini Notebook 連線失敗，請確認路徑和登入狀態。",
+            "A local file or the Gemini Notebook connection failed; check the path and your login.")
+        print(t(f"Gemini Notebook 匯入未完成：{detail}", f"Gemini Notebook import incomplete: {detail}"))
         if course_dir is not None:
-            retry = f'ntu-cool-materials notebooklm --course-dir "{course_dir}"'
+            retry = f'ntu-cool-materials gemini-notebook --course-dir "{course_dir}"'
             print(t(f"已下載的教材都保留在本機；修正後可重試：\n  {retry}",
                     f"Everything downloaded stays on disk; after fixing, retry with:\n  {retry}"))
         return 1

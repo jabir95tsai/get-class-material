@@ -1,6 +1,6 @@
-"""Convert downloaded Excel workbooks to Markdown so NotebookLM can import them.
+"""Convert downloaded Excel workbooks to Markdown so Gemini Notebook can import them.
 
-NotebookLM rejects .xlsx/.xls sources. Each workbook gets a sibling
+Gemini Notebook rejects .xlsx/.xls sources. Each workbook gets a sibling
 `<name>.xlsx.md` (one `## <sheet>` table per worksheet) rendered by Microsoft's
 markitdown, which is an optional dependency (`pip install "get-class-material[excel]"`).
 The original workbook is never modified. Conversion is idempotent: a Markdown
@@ -16,7 +16,8 @@ from .console import pip_install_hint
 from .i18n import t
 from .storage import atomic_write_text
 
-SPREADSHEET_TYPES = {".xlsx", ".xls"}
+# Gemini Notebook left an uploaded .csv in an error state; the Markdown table imports reliably.
+SPREADSHEET_TYPES = {".xlsx", ".xls", ".csv"}
 INSTALL_HINT = pip_install_hint('"get-class-material[excel]"', upgrade=False)
 
 
@@ -82,8 +83,8 @@ def convert_spreadsheets(course_dir: Path, *, quiet: bool = False) -> ConvertSta
         stats.missing_dependency = True
         if not quiet:
             print(t(
-                f"  ⚠ 有 {len(pending)} 個 Excel 檔未轉成 Markdown(NotebookLM 不支援 Excel)。安裝轉換工具:{INSTALL_HINT}",
-                f"  ⚠ {len(pending)} Excel file(s) not converted to Markdown (NotebookLM can't read Excel). Install: {INSTALL_HINT}",
+                f"  ⚠ 有 {len(pending)} 個 Excel/CSV 檔未轉成 Markdown(Gemini Notebook 無法直接讀取)。安裝轉換工具:{INSTALL_HINT}",
+                f"  ⚠ {len(pending)} Excel/CSV file(s) not converted to Markdown (Gemini Notebook can't read them directly). Install: {INSTALL_HINT}",
             ))
         return stats
     for workbook in pending:
@@ -92,8 +93,8 @@ def convert_spreadsheets(course_dir: Path, *, quiet: bool = False) -> ConvertSta
         except Exception as exc:  # A bad workbook must never break the download run.
             stats.failed.append(f"{workbook.name}: {type(exc).__name__}: {exc}")
             if not quiet:
-                print(t(f"  ⚠ Excel 轉換失敗 {workbook.name}: {exc}",
-                        f"  ⚠ Excel conversion failed for {workbook.name}: {exc}"))
+                print(t(f"  ⚠ Excel/CSV 轉換失敗 {workbook.name}: {exc}",
+                        f"  ⚠ Excel/CSV conversion failed for {workbook.name}: {exc}"))
             continue
         stats.done += 1
         if not quiet:

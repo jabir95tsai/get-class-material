@@ -126,8 +126,8 @@ class LoginBrowserLifetimeTests(unittest.TestCase):
         self.assertIsNone(cli._close_completed_login(None))
 
 
-class PickNotebookLMBatchTests(unittest.TestCase):
-    """Multi-course picks must ask about NotebookLM once, after every
+class PickGeminiNotebookBatchTests(unittest.TestCase):
+    """Multi-course picks must ask about Gemini Notebook once, after every
     download, and still offer courses that had a few failed items."""
 
     COURSES = [{"id": 1, "name": "Alpha"}, {"id": 2, "name": "Beta"}, {"id": 3, "name": "Gamma"}]
@@ -162,10 +162,10 @@ class PickNotebookLMBatchTests(unittest.TestCase):
                 mock.patch.object(cli, "CanvasSessionClient", return_value=client), \
                 mock.patch.object(cli, "read_headers_file", return_value={}), \
                 mock.patch.object(cli, "download_course", side_effect=fake_download_course), \
-                mock.patch.object(cli, "_cmd_notebooklm",
+                mock.patch.object(cli, "_cmd_gemini_notebook",
                                   side_effect=lambda d, *_a, **_k: imported.append(d) or 0), \
                 mock.patch("ntu_cool_materials.console.stdin_is_interactive", return_value=True), \
-                mock.patch("ntu_cool_materials.notebooklm_api.api_available", return_value=True), \
+                mock.patch("ntu_cool_materials.gemini_notebook_api.api_available", return_value=True), \
                 mock.patch("builtins.input", side_effect=fake_input), \
                 contextlib.redirect_stdout(io.StringIO()):
             cli._cmd_pick("https://cool.ntu.edu.tw", args)
@@ -175,7 +175,7 @@ class PickNotebookLMBatchTests(unittest.TestCase):
         imported, prompts = self._run_pick(["1 2 3", "1 3", "q"])
         tmp = imported[0].parent
         self.assertEqual(imported, [tmp / "1", tmp / "3"])
-        notebook_prompts = [p for p in prompts if "NotebookLM" in p]
+        notebook_prompts = [p for p in prompts if "Gemini Notebook" in p]
         self.assertEqual(len(notebook_prompts), 1)
 
     def test_batch_all_imports_every_course(self) -> None:

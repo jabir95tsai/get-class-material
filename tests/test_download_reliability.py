@@ -370,7 +370,7 @@ class PipelineTests(unittest.TestCase):
         self.client.list_paginated.return_value = [
             {"id": 10, "name": "Week 1", "items": [{"type": "File", "content_id": 1, "title": "Slides.pdf"}]}
         ]
-        self.client.list_course_files.side_effect = CanvasAPIError("Files unavailable", status_code=403)
+        self.client.list_course_files.side_effect = CanvasAPIError("Files unavailable", status_code=500)
         self.client.get_json.return_value = {"display_name": "Slides.pdf", "size": 3}
         def download(_fid, target, _headers, **_kwargs):
             target.write_bytes(b"new")
@@ -382,6 +382,25 @@ class PipelineTests(unittest.TestCase):
         self.assertFalse(plan.stats.successful)
         self.assertTrue((plan.course_dir / "week1/Slides.pdf").is_file())
         self.assertIn("Files unavailable", plan.stats.pdfs.failed[0])
+
+    def test_hidden_files_tab_403_is_skipped_not_failed(self):
+        self.client.list_paginated.return_value = [
+            {"id": 10, "name": "Week 1", "items": [{"type": "File", "content_id": 1, "title": "Slides.pdf"},
+                                                   {"type": "File", "content_id": 2, "title": "Sol.pdf"}]}
+        ]
+        self.client.list_course_files.side_effect = CanvasAPIError("Files hidden", status_code=403)
+        self.client.get_json.side_effect = lambda path: (
+            {"display_name": "Sol.pdf", "locked_for_user": True, "unlock_at": "2026-12-09T04:00:00Z"}
+            if path.endswith("/2") else {"display_name": "Slides.pdf", "size": 3})
+        def download(_fid, target, _headers, **_kwargs):
+            target.write_bytes(b"new")
+        with patch.object(p, "_download_canvas_file", side_effect=download) as dl:
+            plan = p.download_course(course_id="1", output_dir=self.root, client=self.client,
+                                     skip_announcements=True, skip_pages=True,
+                                     skip_youtube=True, skip_cool_videos=True)
+        self.assertEqual(dl.call_count, 1)
+        self.assertEqual(plan.stats.pdfs.failed, [])
+        self.assertTrue(plan.stats.successful)
 
     def test_file_collision_update_size_corruption_and_hash_verification(self):
         items = [{"id": i, "content_id": i, "type": "File", "title": "Lecture.pdf"} for i in (1, 2)]
@@ -502,15 +521,15 @@ class PipelineTests(unittest.TestCase):
         confirm.assert_not_called()
         login.assert_not_called()
 
-    def test_download_course_imports_to_notebooklm_despite_failed_items(self):
+    def test_download_course_imports_to_gemini_notebook_despite_failed_items(self):
         headers = self.root / "headers.txt"
         headers.write_text("User-Agent: synthetic")
         args = cli._build_parser().parse_args(["download-course", "--course-id", "1", "--out", str(self.root),
-            "--headers-file", str(headers), "--notebooklm", "--skip-pages", "--skip-announcements",
+            "--headers-file", str(headers), "--gemini-notebook", "--skip-pages", "--skip-announcements",
             "--skip-youtube", "--skip-cool-videos"])
         with patch.object(p, "plan_course", return_value=self.plan([])), \
              patch.object(p, "download_files", side_effect=[p.StageStats(failed=["synthetic failure"]), p.StageStats()]), \
-             patch.object(cli, "_cmd_notebooklm", return_value=0) as imported:
+             patch.object(cli, "_cmd_gemini_notebook", return_value=0) as imported:
             self.assertEqual(cli._cmd_download_course(self.client.base_url, args), 1)
         imported.assert_called_once()
 
@@ -529,7 +548,7 @@ class PipelineTests(unittest.TestCase):
         self.client.list_courses.return_value = [{"id": "1", "name": "Synthetic"}]
         self.client.check_auth.return_value = "ok"
         args = cli._build_parser().parse_args(["pick", "--headers-file", str(headers), "--out", str(self.root),
-                                              "--keep-terminal", "--no-notebooklm"])
+                                              "--keep-terminal", "--no-gemini-notebook"])
         failed = self.plan([])
         failed.stats = p.CourseStats(pdfs=p.StageStats(failed=["synthetic failure"]))
         success = self.plan([])
@@ -554,7 +573,7 @@ class PipelineTests(unittest.TestCase):
         plan.stats = p.CourseStats()
         for flag, answer, imports, prompts, available in [
             ([], "y", 1, 1, True), ([], "n", 0, 1, True),
-            (["--notebooklm"], "n", 1, 0, True), (["--no-notebooklm"], "y", 0, 0, True),
+            (["--gemini-notebook"], "n", 1, 0, True), (["--no-gemini-notebook"], "y", 0, 0, True),
             # Without notebooklm-py the question would only lead to a failure.
             ([], "y", 0, 0, False),
         ]:
@@ -569,12 +588,12 @@ class PipelineTests(unittest.TestCase):
                  patch("ntu_cool_materials.ntu_credentials.offer_credentials"), \
                  patch("ntu_cool_materials.console.stdin_is_interactive", return_value=True), \
                  patch("ntu_cool_materials.console.choose", return_value=answer) as choose, \
-                 patch("ntu_cool_materials.notebooklm_api.api_available", return_value=available), \
-                 patch.object(cli, "_cmd_notebooklm", return_value=0) as do_import, \
+                 patch("ntu_cool_materials.gemini_notebook_api.api_available", return_value=available), \
+                 patch.object(cli, "_cmd_gemini_notebook", return_value=0) as do_import, \
                  patch("builtins.input", side_effect=["1", "q"]):
                 self.assertEqual(cli._cmd_pick(self.client.base_url, args), 0)
             if not available:
-                self.assertEqual(self.stdout.getvalue().count("get-class-material[notebooklm]"), 1)
+                self.assertEqual(self.stdout.getvalue().count("get-class-material[gemini-notebook]"), 1)
             self.assertEqual(choose.call_count, prompts)
             self.assertEqual(do_import.call_count, imports)
             if imports:
@@ -902,6 +921,17 @@ class PipelineTests(unittest.TestCase):
         html = '<a href="https://other.invalid/files/123">External</a>'
         self.assertIn("https://other.invalid/files/123", html_to_markdown(html))
         self.assertEqual(canvas_file_links(html, self.client.base_url), {})
+
+
+
+
+class TlsContextTests(unittest.TestCase):
+    def test_tls_context_verifies_without_strict_x509(self):
+        import ssl
+        context = http_io._tls_context()
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(context.check_hostname)
+        self.assertFalse(context.verify_flags & getattr(ssl, "VERIFY_X509_STRICT", 0))
 
 
 if __name__ == "__main__":

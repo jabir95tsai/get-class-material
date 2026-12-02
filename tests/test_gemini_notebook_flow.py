@@ -7,16 +7,16 @@ from pathlib import Path
 from unittest.mock import patch
 
 from ntu_cool_materials import cli
-from ntu_cool_materials.notebooklm import NotebookLMError
-from ntu_cool_materials.notebooklm_api import api_client_context
-from ntu_cool_materials.notebooklm_flow import guided_import, select_course_folder
+from ntu_cool_materials.gemini_notebook import GeminiNotebookError
+from ntu_cool_materials.gemini_notebook_api import api_client_context
+from ntu_cool_materials.gemini_notebook_flow import guided_import, select_course_folder
 
 
 class PublicFlowTests(unittest.TestCase):
     def test_guide_routes_directly_to_api_without_mode_prompt(self):
         with patch("ntu_cool_materials.console.stdin_is_interactive", return_value=True), \
              patch("builtins.input") as ask, \
-             patch("ntu_cool_materials.notebooklm_api.run_api_import", return_value=0) as run:
+             patch("ntu_cool_materials.gemini_notebook_api.run_api_import", return_value=0) as run:
             self.assertEqual(guided_import(self.root), 0)
         ask.assert_not_called()
         self.assertEqual(run.call_args.args[0], self.root)
@@ -34,25 +34,25 @@ class PublicFlowTests(unittest.TestCase):
         for flag in ("--manual", "--extension", "--browser"):
             with self.subTest(flag=flag), contextlib.redirect_stderr(io.StringIO()), \
                  self.assertRaises(SystemExit):
-                cli.main(["notebooklm", "--course-dir", str(self.root), flag])
+                cli.main(["gemini-notebook", "--course-dir", str(self.root), flag])
 
     def test_failed_import_keeps_materials_and_prints_retry_command(self):
         with patch("ntu_cool_materials.console.stdin_is_interactive", return_value=False), \
-             patch("ntu_cool_materials.notebooklm_api.run_api_import", side_effect=NotebookLMError("API failed")):
-            self.assertEqual(cli.main(["notebooklm", "--course-dir", str(self.root)]), 1)
+             patch("ntu_cool_materials.gemini_notebook_api.run_api_import", side_effect=GeminiNotebookError("API failed")):
+            self.assertEqual(cli.main(["gemini-notebook", "--course-dir", str(self.root)]), 1)
         self.assertIn("API failed", self.output.getvalue())
-        self.assertIn(f'notebooklm --course-dir "{self.root}"', self.output.getvalue())
+        self.assertIn(f'gemini-notebook --course-dir "{self.root}"', self.output.getvalue())
 
     def test_missing_package_explains_how_to_install(self):
         with patch.dict(sys.modules, {"notebooklm": None}):
-            with self.assertRaises(NotebookLMError) as caught:
+            with self.assertRaises(GeminiNotebookError) as caught:
                 api_client_context()
-        self.assertIn("get-class-material[notebooklm]", str(caught.exception))
+        self.assertIn("get-class-material[gemini-notebook]", str(caught.exception))
         self.assertIn(sys.executable, str(caught.exception))
 
     def test_guide_passes_source_options_to_api(self):
         with patch("ntu_cool_materials.console.stdin_is_interactive", return_value=True), \
-             patch("ntu_cool_materials.notebooklm_api.run_api_import", return_value=0) as run:
+             patch("ntu_cool_materials.gemini_notebook_api.run_api_import", return_value=0) as run:
             guided_import(self.root, include_media=True, max_sources=17)
         self.assertTrue(run.call_args.kwargs["include_media"])
         self.assertEqual(run.call_args.kwargs["max_sources"], 17)
@@ -68,56 +68,56 @@ class PublicFlowTests(unittest.TestCase):
                             ("--guide", ["--show-skipped"])):
             with self.subTest(mode=mode, extra=extra), contextlib.redirect_stdout(io.StringIO()) as output, \
                  patch("ntu_cool_materials.console.stdin_is_interactive", return_value=True):
-                self.assertEqual(cli.main(["notebooklm", "--course-dir", str(self.root), mode, *extra]), 0)
+                self.assertEqual(cli.main(["gemini-notebook", "--course-dir", str(self.root), mode, *extra]), 0)
                 lines = output.getvalue()
                 self.assertEqual(lines.count("略過的檔案（共 3 個）"), 1)
                 if extra:
                     self.assertIn("空檔案（2 個）\n    - a.pdf\n    - b.pdf", lines)
-                    self.assertIn("NotebookLM 不支援的格式（1 個）\n    - slides.xyz", lines)
+                    self.assertIn("Gemini Notebook 不支援的格式（1 個）\n    - slides.xyz", lines)
                 else:
                     self.assertIn("--show-skipped", lines)
                     self.assertNotIn("a.pdf", lines)
                     self.assertNotIn("slides.xyz", lines)
 
     def test_guide_hashes_each_file_only_once(self):
-        from ntu_cool_materials import notebooklm, notebooklm_api, notebooklm_plan
+        from ntu_cool_materials import gemini_notebook, gemini_notebook_api, gemini_notebook_plan
         with patch("ntu_cool_materials.console.stdin_is_interactive", return_value=True), \
-             patch.object(notebooklm_plan, "sha256_file", wraps=notebooklm_plan.sha256_file) as hashed, \
-             patch.object(notebooklm_api, "NotebookLMAPIAdapter") as adapter, \
-             patch.object(notebooklm_api, "import_plan",
-                          return_value=notebooklm.ImportResult(notebook_url="https://notebook.google.com/notebook/x")):
+             patch.object(gemini_notebook_plan, "sha256_file", wraps=gemini_notebook_plan.sha256_file) as hashed, \
+             patch.object(gemini_notebook_api, "GeminiNotebookAPIAdapter") as adapter, \
+             patch.object(gemini_notebook_api, "import_plan",
+                          return_value=gemini_notebook.ImportResult(notebook_url="https://notebook.google.com/notebook/x")):
             guided_import(self.root)
         adapter.assert_called_once()
         self.assertEqual(hashed.call_count, 3)
 
-    def test_english_ui_covers_notebooklm_messages(self):
+    def test_english_ui_covers_gemini_notebook_messages(self):
         from ntu_cool_materials.i18n import set_lang
         self.addCleanup(set_lang, "zh")
         with patch("ntu_cool_materials.console.stdin_is_interactive", return_value=False), \
-             patch("ntu_cool_materials.notebooklm_api.run_api_import", side_effect=NotebookLMError("API failed")):
-            self.assertEqual(cli.main(["notebooklm", "--course-dir", str(self.root), "--lang", "en"]), 1)
-        self.assertIn("NotebookLM import incomplete: API failed", self.output.getvalue())
+             patch("ntu_cool_materials.gemini_notebook_api.run_api_import", side_effect=GeminiNotebookError("API failed")):
+            self.assertEqual(cli.main(["gemini-notebook", "--course-dir", str(self.root), "--lang", "en"]), 1)
+        self.assertIn("Gemini Notebook import incomplete: API failed", self.output.getvalue())
         (self.root / "slides.xyz").write_text("x", encoding="utf-8")
-        from ntu_cool_materials.notebooklm import build_import_plan
-        self.assertIn(("slides.xyz", "format NotebookLM doesn't support"), build_import_plan(self.root).skipped)
+        from ntu_cool_materials.gemini_notebook import build_import_plan
+        self.assertIn(("slides.xyz", "format Gemini Notebook doesn't support"), build_import_plan(self.root).skipped)
 
     def test_existing_notebook_url_passed_to_api(self):
         url = "https://notebooklm.google.com/notebook/example"
         with patch("ntu_cool_materials.console.stdin_is_interactive", return_value=True), \
-             patch("ntu_cool_materials.notebooklm_api.run_api_import", return_value=0) as automatic:
+             patch("ntu_cool_materials.gemini_notebook_api.run_api_import", return_value=0) as automatic:
             self.assertEqual(guided_import(self.root, notebook_url=url), 0)
         self.assertEqual(automatic.call_args.kwargs["notebook_url"], url)
 
     def test_api_failure_propagates_without_extra_prompt(self):
         with patch("ntu_cool_materials.console.stdin_is_interactive", return_value=True), patch("builtins.input") as ask, \
-             patch("ntu_cool_materials.notebooklm_api.run_api_import", side_effect=NotebookLMError("API failed")):
-            with self.assertRaises(NotebookLMError):
+             patch("ntu_cool_materials.gemini_notebook_api.run_api_import", side_effect=GeminiNotebookError("API failed")):
+            with self.assertRaises(GeminiNotebookError):
                 guided_import(self.root)
         ask.assert_not_called()
 
     def test_noninteractive_no_folder_fails_without_prompt(self):
         with patch("ntu_cool_materials.console.stdin_is_interactive", return_value=False), patch("builtins.input") as ask:
-            self.assertEqual(cli.main(["notebooklm"]), 1)
+            self.assertEqual(cli.main(["gemini-notebook"]), 1)
         ask.assert_not_called()
 
     def test_picker_ignores_hidden_folders(self):

@@ -5,6 +5,7 @@ import hashlib
 import http.client
 import json
 import re
+import ssl
 import time
 import urllib.error
 import urllib.parse
@@ -23,6 +24,14 @@ class DownloadError(RuntimeError):
 class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+def _tls_context() -> ssl.SSLContext:
+    # Python 3.13 enables strict X.509 checks; NTU's video CDN cert lacks a Subject Key
+    # Identifier. Chain and hostname are still verified.
+    context = ssl.create_default_context()
+    context.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
+    return context
 
 
 RETRY_CODES = {429, 500, 502, 503, 504}
@@ -56,7 +65,7 @@ def retry_delay(attempt: int, headers=None) -> float:
 
 def open_url(url: str, headers_for_url, *, timeout=60, api_origin=None, extra_headers=None):
     """One GET attempt; each redirect receives freshly scoped credentials."""
-    opener = urllib.request.build_opener(NoRedirectHandler)
+    opener = urllib.request.build_opener(NoRedirectHandler, urllib.request.HTTPSHandler(context=_tls_context()))
     current = url
     for _ in range(10):
         parsed = urllib.parse.urlsplit(current)

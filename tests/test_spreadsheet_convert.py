@@ -7,7 +7,7 @@ from importlib import import_module
 from pathlib import Path
 from unittest.mock import patch
 
-from ntu_cool_materials.notebooklm import build_import_plan
+from ntu_cool_materials.gemini_notebook import build_import_plan
 from ntu_cool_materials.spreadsheet_convert import convert_spreadsheets, markdown_path_for
 
 try:
@@ -96,6 +96,14 @@ class SpreadsheetConvertTests(unittest.TestCase):
         plan = build_import_plan(self.root)
         self.assertEqual([s.relative_path for s in plan.sources], ["week1/grades.xlsx.md"])
         self.assertTrue(any(path == "week1/grades.xlsx" for path, _ in plan.skipped))
+
+    def test_csv_is_imported_as_markdown(self):
+        (self.week / "xydata.csv").write_text("x,y\n1,2\n", encoding="utf-8")
+        with patch("ntu_cool_materials.spreadsheet_convert._load_converter", return_value=FakeConverter()):
+            _quiet(convert_spreadsheets, self.root)
+        plan = build_import_plan(self.root)
+        self.assertIn("week1/xydata.csv.md", [s.relative_path for s in plan.sources])
+        self.assertTrue(any(path == "week1/xydata.csv" for path, _ in plan.skipped))
 
     @unittest.skipIf(openpyxl is None, "markitdown[xlsx] not installed")
     def test_real_workbook_renders_every_sheet(self):

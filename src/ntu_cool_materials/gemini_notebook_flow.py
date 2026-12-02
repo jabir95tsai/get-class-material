@@ -1,4 +1,4 @@
-"""Interactive course selection and guided NotebookLM API import."""
+"""Interactive course selection and guided Gemini Notebook API import."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -6,8 +6,8 @@ from pathlib import Path
 from . import console
 from .console import choose
 from .i18n import t
-from .notebooklm_models import NotebookLMError
-from .notebooklm_plan import build_import_plan
+from .gemini_notebook_models import GeminiNotebookError
+from .gemini_notebook_plan import build_import_plan
 from .spreadsheet_convert import convert_spreadsheets
 
 
@@ -15,18 +15,18 @@ def guided_import(course_dir: Path, *, notebook_url: str | None = None,
                   include_media: bool = True, max_sources: int | None = None,
                   storage_path: Path | None = None, show_skipped: bool = False) -> int:
     if not console.stdin_is_interactive():
-        raise NotebookLMError(t("互動引導需要終端機。自動化請傳入 --course-dir 與明確參數；預覽可加 --dry-run。",
-                                "The guided import needs a terminal. For automation pass --course-dir and explicit options; add --dry-run to preview."))
+        raise GeminiNotebookError(t("互動引導需要終端機。自動化請傳入 --course-dir 與明確參數；預覽可加 --dry-run。",
+                                    "The guided import needs a terminal. For automation pass --course-dir and explicit options; add --dry-run to preview."))
     convert_spreadsheets(course_dir)  # so the source count below includes converted workbooks
     plan = build_import_plan(course_dir, include_media=include_media)
-    print(t(f"\nNotebookLM 匯入引導\n課程：{plan.root.name}\n"
+    print(t(f"\nGemini Notebook 匯入引導\n課程：{plan.root.name}\n"
             f"可用來源：{len(plan.sources)}",
-            f"\nNotebookLM guided import\nCourse: {plan.root.name}\n"
+            f"\nGemini Notebook guided import\nCourse: {plan.root.name}\n"
             f"Usable sources: {len(plan.sources)}"))
     if not plan.sources:
         plan.print_skipped(show_details=show_skipped)
         return 0
-    from .notebooklm_api import run_api_import
+    from .gemini_notebook_api import run_api_import
     # Hand over the plan: rebuilding it would hash every file (videos included) twice.
     run_api_import(plan.root, include_media=include_media, max_sources=max_sources,
                    notebook_url=notebook_url, storage_path=storage_path, interactive=True,
@@ -37,12 +37,12 @@ def guided_import(course_dir: Path, *, notebook_url: str | None = None,
 def resolve_course_folder(output_root: Path, course_id: str) -> Path:
     """Select an exact downloaded course ID without prompting or guessing a term."""
     if not course_id.isascii() or not course_id.isdecimal():
-        raise NotebookLMError(t("課程 ID 必須是數字。", "The course ID must be a number."))
+        raise GeminiNotebookError(t("課程 ID 必須是數字。", "The course ID must be a number."))
     matches = [p for p in output_root.iterdir()
                if p.is_dir() and not p.is_symlink() and not p.name.startswith(".")
                and p.name.endswith(f"({course_id})")] if output_root.is_dir() else []
     if len(matches) != 1:
-        raise NotebookLMError(t(
+        raise GeminiNotebookError(t(
             f"課程 {course_id} 找到 {len(matches)} 個資料夾；請先下載，或用 --course-dir 指定確切路徑。",
             f"Found {len(matches)} folders for course {course_id}; download it first, or pass the exact path with --course-dir."))
     return matches[0]
@@ -51,7 +51,7 @@ def resolve_course_folder(output_root: Path, course_id: str) -> Path:
 def select_course_folder(output_root: Path) -> Path | None:
     """Only inspect the configured materials root; never scan the user's home."""
     if not console.stdin_is_interactive():
-        raise NotebookLMError(t("非互動模式請提供 --course-dir。", "Pass --course-dir when not running interactively."))
+        raise GeminiNotebookError(t("非互動模式請提供 --course-dir。", "Pass --course-dir when not running interactively."))
     folders = sorted((p for p in output_root.iterdir() if p.is_dir() and not p.name.startswith(".")),
                      key=lambda p: p.name) if output_root.is_dir() else []
     print(t("\n選擇已下載的課程：", "\nPick a downloaded course:"))

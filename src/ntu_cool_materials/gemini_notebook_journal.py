@@ -1,4 +1,4 @@
-"""Read, validate, lock and atomically persist the per-course NotebookLM journal."""
+"""Read, validate, lock and atomically persist the per-course Gemini Notebook journal."""
 from __future__ import annotations
 
 import errno
@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .i18n import t
-from .notebooklm_models import ANNOUNCEMENT_PATHS, SYLLABUS_PATHS, NotebookLMError, validate_notebook_url
+from .gemini_notebook_models import ANNOUNCEMENT_PATHS, SYLLABUS_PATHS, GeminiNotebookError, validate_notebook_url
 from .storage import hide_file
 
 
@@ -40,8 +40,8 @@ def read_state(path: Path) -> dict:
             validate_notebook_url(state["default_url"])
         return state
     except (ValueError, TypeError, AttributeError) as exc:
-        raise NotebookLMError(t("匯入紀錄格式損壞；請先檢查 .notebooklm-import.json，避免重複上傳。",
-                                "The import record is corrupt; check .notebooklm-import.json first to avoid duplicate uploads.")) from exc
+        raise GeminiNotebookError(t("匯入紀錄格式損壞；請先檢查 .notebooklm-import.json，避免重複上傳。",
+                                    "The import record is corrupt; check .notebooklm-import.json first to avoid duplicate uploads.")) from exc
 
 
 def save_state(path: Path, state: dict) -> None:
@@ -76,16 +76,16 @@ def import_lock(root: Path):
         except OSError as exc:
             if exc.errno not in {errno.EACCES, errno.EAGAIN}:
                 raise
-            raise NotebookLMError(t("此課程已有匯入工作正在執行，請等它結束後再試。",
-                                    "An import is already running for this course. Wait for it to finish before retrying.")) from exc
+            raise GeminiNotebookError(t("此課程已有匯入工作正在執行，請等它結束後再試。",
+                                        "An import is already running for this course. Wait for it to finish before retrying.")) from exc
 
         # Older versions create a file here. A directory marks an import protected by the OS lock.
         try:
             marker.mkdir()
         except FileExistsError as exc:
             if marker.is_symlink() or not marker.is_dir():
-                raise NotebookLMError(t("此課程有舊版匯入鎖。請確認舊版匯入已結束，再將 .notebooklm-import.lock 改名。",
-                                        "This course has a legacy import lock. Confirm the old import has stopped before renaming .notebooklm-import.lock.")) from exc
+                raise GeminiNotebookError(t("此課程有舊版匯入鎖。請確認舊版匯入已結束，再將 .notebooklm-import.lock 改名。",
+                                            "This course has a legacy import lock. Confirm the old import has stopped before renaming .notebooklm-import.lock.")) from exc
         try:
             yield
         finally:

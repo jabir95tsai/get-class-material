@@ -340,6 +340,10 @@ def _unlisted_course_files(plan: CoursePlan, client: CanvasSessionClient, stats:
     except SessionExpiredError:
         raise
     except (CanvasAPIError, DownloadError, OSError, ValueError) as exc:
+        if getattr(exc, "status_code", None) == 403:
+            # The teacher hid the Files tab; module files were already handled.
+            print(t("  [skip] 此課程未開放「檔案」頁面", "  [skip] This course hides its Files page"))
+            return None
         stats.failed.append(t(f"課程檔案清單：{exc}", f"Course file listing: {exc}"))
         return None
 
@@ -440,6 +444,12 @@ def download_files(plan: CoursePlan, client: CanvasSessionClient, *, only_unlist
                         if old:
                             previous_files[key] = (fid, old, target, version)
                     if store.artifact_current(key, target, version, verify_hash=plan.verify_files):
+                        stats.skipped += 1
+                        continue
+                    if info.get("locked_for_user") or info.get("hidden_for_user"):
+                        # Canvas answers 403 until unlock_at; a later run picks it up.
+                        when = info.get("unlock_at") or "?"
+                        print(t(f"  [locked] {target.name}（開放時間 {when}）", f"  [locked] {target.name} (unlocks {when})"))
                         stats.skipped += 1
                         continue
                     jobs.append((key, fid, target, version, size))

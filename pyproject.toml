@@ -41,6 +41,7 @@ Issues = "https://github.com/jabir95tsai/get_class_material/issues"
 dev = ["build", "twine"]
 lint = ["ruff==0.16.1", "mypy==2.3.0"]
 excel = ["markitdown[xlsx,xls]>=0.1.2"]
+gemini-notebook = ["notebooklm-py[browser]==0.8.6", "markitdown[xlsx,xls]>=0.1.2", "markdown-it-py>=3,<5"]
 notebooklm = ["notebooklm-py[browser]==0.8.6", "markitdown[xlsx,xls]>=0.1.2", "markdown-it-py>=3,<5"]
 
 [project.scripts]

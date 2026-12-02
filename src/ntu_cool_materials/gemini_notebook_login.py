@@ -2,6 +2,8 @@
 import sys
 from functools import wraps
 
+DISABLE_BOUND_SESSIONS = "--disable-features=EnableBoundSessionCredentials,DeviceBoundSessions"
+
 
 def main():
     from notebooklm.notebooklm_cli import main as notebooklm_main
@@ -13,6 +15,10 @@ def main():
     @wraps(launch)
     def sandboxed_launch(self, **kwargs):
         kwargs["chromium_sandbox"] = True
+        # Chrome on Windows binds the Google session to the TPM (DBSC), so the exported
+        # __Secure-1PSIDTS cannot be refreshed outside this browser and the API is signed
+        # out minutes later. Playwright appends user args last, so this switch wins.
+        kwargs["args"] = [*kwargs.get("args", ()), DISABLE_BOUND_SESSIONS]
         return launch(self, **kwargs)
 
     BrowserType.launch_persistent_context = sandboxed_launch
