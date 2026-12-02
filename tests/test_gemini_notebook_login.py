@@ -1,4 +1,5 @@
 import sys
+import types
 import unittest
 from unittest.mock import patch
 
@@ -17,8 +18,11 @@ class GeminiNotebookLoginTests(unittest.TestCase):
         def record(self, **kwargs):
             seen.update(kwargs)
 
+        # notebooklm-py is an optional extra that CI does not install.
+        cli_module = types.SimpleNamespace(main=fake_cli)
         with patch.object(BrowserType, "launch_persistent_context", record), \
-             patch("notebooklm.notebooklm_cli.main", fake_cli), \
+             patch.dict(sys.modules, {"notebooklm": types.ModuleType("notebooklm"),
+                                      "notebooklm.notebooklm_cli": cli_module}), \
              patch.object(sys, "argv", ["prog"]):
             gemini_notebook_login.main()
             self.assertEqual(sys.argv, ["prog"])
