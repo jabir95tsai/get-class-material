@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -97,9 +98,10 @@ def refresh_headers_file(
 
     base_url = base_url.rstrip("/")
     if course_id:
-        target_url = f"{base_url}/courses/{course_id}/announcements"
+        quoted_course_id = urllib.parse.quote(str(course_id), safe="")
+        target_url = f"{base_url}/courses/{quoted_course_id}/announcements"
         api_url = (
-            f"{base_url}/api/v1/courses/{course_id}/discussion_topics"
+            f"{base_url}/api/v1/courses/{quoted_course_id}/discussion_topics"
             "?per_page=100&only_announcements=true&order_by=recent_activity"
         )
     else:

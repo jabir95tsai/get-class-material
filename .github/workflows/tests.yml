@@ -23,6 +23,8 @@ jobs:
         run: python -m mypy
       - name: Check core import direction
         run: python -m unittest discover -s tests -p test_core_imports.py
+      - name: Check repository invariants
+        run: python -m unittest discover -s tests -p test_repo_invariants.py
 
   test:
     runs-on: ${{ matrix.os }}

@@ -511,7 +511,10 @@ def save_pages(plan: CoursePlan, client: CanvasSessionClient, course_id: str) ->
                 page = fetch_page(client, course_id, str(slug))
                 title = str(item.get("title") or page.get("title") or slug)
                 base_url = getattr(client, "base_url", f"https://{CANVAS_NETLOC}")
-                page_url = f"{base_url}/courses/{course_id}/pages/{urllib.parse.quote(str(slug), safe='')}"
+                page_url = (
+                    f"{base_url}/courses/{urllib.parse.quote(str(course_id), safe='')}"
+                    f"/pages/{urllib.parse.quote(str(slug), safe='')}"
+                )
                 body = html_to_markdown(page.get("body"), base_url=page_url)
                 text = f"# {page.get('title') or title}\n\n{body}\n"
                 version = hashlib.sha256(text.encode()).hexdigest()
@@ -802,7 +805,11 @@ def _ensure_logged_in(page, course_id: str | None, sso_timeout_sec: int) -> bool
     """Navigate to course root (or /courses if no id); if bounced to login, wait for SSO."""
     from playwright.sync_api import TimeoutError as PWTimeout
 
-    target = f"https://{CANVAS_NETLOC}/courses/{course_id}" if course_id else f"https://{CANVAS_NETLOC}/courses"
+    target = (
+        f"https://{CANVAS_NETLOC}/courses/{urllib.parse.quote(str(course_id), safe='')}"
+        if course_id
+        else f"https://{CANVAS_NETLOC}/courses"
+    )
     print(f"    確認登入狀態 ({target})")
     # `wait_until="commit"` returns as soon as the browser commits the
     # navigation (i.e. starts loading the response) rather than blocking
@@ -973,7 +980,11 @@ def _session_alive(page, course_id: str | None, settle_ms: int = 15000) -> bool:
     login URL gets `settle_ms` to resolve before we call the session dead."""
     from playwright.sync_api import TimeoutError as PWTimeout
 
-    target = f"https://{CANVAS_NETLOC}/courses/{course_id}" if course_id else f"https://{CANVAS_NETLOC}/courses"
+    target = (
+        f"https://{CANVAS_NETLOC}/courses/{urllib.parse.quote(str(course_id), safe='')}"
+        if course_id
+        else f"https://{CANVAS_NETLOC}/courses"
+    )
     try:
         page.goto(target, wait_until="domcontentloaded", timeout=60000)
     except PWTimeout:
@@ -1080,7 +1091,10 @@ def capture_and_download_cool_videos_in_page(plan: CoursePlan, page, captured: d
     stats = StageStats(skipped=skipped)
     with _manifest(plan) as store:
         for week, item, vid, key, target, version in pending:
-            module_url = f"https://{CANVAS_NETLOC}/courses/{course_id}/modules/items/{item['id']}"
+            module_url = (
+                f"https://{CANVAS_NETLOC}/courses/{urllib.parse.quote(str(course_id), safe='')}"
+                f"/modules/items/{urllib.parse.quote(str(item['id']), safe='')}"
+            )
             for attempt in range(2):
                 try:
                     view = _capture_cool_video_in_page(page, captured, module_url, vid, sso_timeout_sec)
