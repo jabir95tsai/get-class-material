@@ -18,6 +18,9 @@ from .gemini_notebook_plan import (
     MAX_FILE_BYTES as MAX_FILE_BYTES,
     MEDIA_TYPES as MEDIA_TYPES,
     build_import_plan as build_import_plan,
+    is_silent,
+    materialize_part,
+    save_part_digests,
 )
 from .spinner import spinner
 from .storage import sha256_file
@@ -75,12 +78,14 @@ def import_plan(plan: ImportPlan, adapter: NotebookAdapter, *, notebook_url: str
         state["default_url"] = url
         record = state["notebooks"].setdefault(url, {"sources": {}})["sources"]
         save_state(path, state)  # Save the notebook before starting any upload.
+        save_part_digests(plan)
         ready = adapter.ready_sources()
         repaired = reconcile_legacy_sources(plan, record, ready, adapter)
         if repaired:
             save_state(path, state)
             print(t(f"已核對原檔並補回 {repaired} 個來源 ID。", f"Verified originals and restored {repaired} source IDs."))
-        used_titles = set(ready.values())
+        # A failed remote source keeps its name taken, so a retry uploads as "name (2)" instead of a duplicate.
+        used_titles = set(ready.values()) | adapter.failed_titles
         result = ImportResult(notebook_url=url)
         pending: list[Source] = []
         confirmed: list[Source] = []
@@ -106,6 +111,14 @@ def import_plan(plan: ImportPlan, adapter: NotebookAdapter, *, notebook_url: str
         for source in plan.sources:
             previous = record.get(source.digest, {})
             source_id = previous.get("source_id")
+            if previous.get("status") == "silent":
+                continue
+            # Placeholders are parts that already uploaded, so they were not silent.
+            if previous.get("status") != "complete" and not source.placeholder and is_silent(source.path):
+                record[source.digest] = {"title": source.title, "status": "silent"}
+                print(t(f"  ⚠ 略過 {source.relative_path}：整段沒有聲音，Gemini Notebook 無法處理。",
+                        f"  ⚠ Skipped {source.relative_path}: no audible sound; Gemini Notebook can't process it."))
+                continue
             if previous.get("status") == "pending" and not upload_title_matches(previous["title"], ready.get(source_id)):
                 exists, recovered_id = adapter.check_pending(source, previous["title"], source_id)
                 already_claimed = any(digest != source.digest and entry.get("source_id") == recovered_id
@@ -116,8 +129,10 @@ def import_plan(plan: ImportPlan, adapter: NotebookAdapter, *, notebook_url: str
                     ready[source_id] = previous["title"]
                     used_titles.add(previous["title"])
                 elif exists:
-                    raise GeminiNotebookError(t(f"先前上傳結果不明：{source.relative_path}。遠端有可能對應的來源，已保留 pending 紀錄。",
-                                                f"Earlier upload not verified: {source.relative_path}. A possible remote match exists; kept the pending record."))
+                    print(t(f"  ⚠ 略過 {source.relative_path}：先前上傳結果不明，遠端有可能對應的來源，已保留 pending 紀錄。",
+                            f"  ⚠ Skipped {source.relative_path}: earlier upload not verified; a possible remote match exists. Kept the pending record."))
+                    result.skipped += 1
+                    continue
             if source_id in ready and (previous["status"] == "complete"
                                        or upload_title_matches(previous["title"], ready[source_id])):
                 previous.update(title=ready[source_id], status="complete")
@@ -139,6 +154,15 @@ def import_plan(plan: ImportPlan, adapter: NotebookAdapter, *, notebook_url: str
             used_titles.add(title)
             pending.append(replace(source, title=title))
         save_state(path, state)
+        for source in [s for s in pending if s.placeholder]:
+            pending.remove(source)
+            real = materialize_part(plan, source)
+            if real is None:
+                print(t(f"  ⚠ 略過 {source.relative_path}：重新分割後與先前上傳的分段不同。",
+                        f"  ⚠ Skipped {source.relative_path}: re-splitting didn't reproduce the earlier part."))
+                result.skipped += 1
+            else:
+                pending.append(real)
         for source in confirmed:
             remove_superseded(source)
         current_count = adapter.source_count()
@@ -178,12 +202,12 @@ def import_plan(plan: ImportPlan, adapter: NotebookAdapter, *, notebook_url: str
                 try:
                     with spinner(t(f"  上傳中 {source.relative_path}", f"  Uploading {source.relative_path}")):
                         adapter.upload(staged, source.title, on_created=remember_source_id)
-                except Exception as exc:
+                except Exception:
                     # Do not include transport exception text: it may contain session URLs.
-                    raise GeminiNotebookError(t(f"上傳尚未確認完成：{source.relative_path}。"
-                                                "已保留 pending 紀錄，請檢查 Gemini Notebook 後再執行。",
-                                                f"Upload not confirmed: {source.relative_path}. The pending "
-                                                "record was kept; check Gemini Notebook, then run again.")) from exc
+                    print(t(f"  ⚠ 略過 {source.relative_path}：上傳尚未確認完成，已保留 pending 紀錄。",
+                            f"  ⚠ Skipped {source.relative_path}: upload not confirmed. Kept the pending record."))
+                    result.skipped += 1
+                    continue
                 entry["status"] = "complete"
                 save_state(path, state)
                 if "announcement_path" in entry or "syllabus_path" in entry:

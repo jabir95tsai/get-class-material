@@ -193,6 +193,7 @@ class GeminiNotebookAPIAdapter:
         self._original_urls = {}
         self.runner = None
         self.read_only = False
+        self.failed_titles: set[str] = set()
 
     def __enter__(self):
         self._log_levels = {}
@@ -354,21 +355,26 @@ class GeminiNotebookAPIAdapter:
                             pass
             if renamed_any:
                 rows = self._sources()
+        busy = (SourceStatus.PREPARING, SourceStatus.PROCESSING)
+        live = (*busy, SourceStatus.READY)
         expected = [s for s in rows if s.title in self.expected_titles]
-        ordinary = [s for s in expected if not is_announcement_title(s.title)]
+        # Failed sources are reported and skipped below; they may share a name with a later re-upload.
+        ordinary = [s for s in expected if s.status in live and not is_announcement_title(s.title)]
         if len({s.title for s in ordinary}) != len(ordinary):
             raise GeminiNotebookError(t("筆記本有重複的教材檔名，請先核對來源；不會再上傳。",
                                         "The notebook has duplicate source names; check them first. Nothing more will be uploaded."))
         for source in expected:
-            if source.status in (SourceStatus.PREPARING, SourceStatus.PROCESSING):
+            if source.status in busy:
                 self.call(self.client.sources.wait_until_ready(self.notebook_id, source.id, timeout=180))
-            elif source.status != SourceStatus.READY:
-                raise GeminiNotebookError(t("筆記本已有同名教材，但狀態錯誤或不明；請先核對來源，不會重送。",
-                                            "A source with this name exists but its status is failed or unknown; check it first. It won't be re-sent."))
         rows = self._sources()
-        if any(s.title in self.expected_titles and s.status != SourceStatus.READY for s in rows):
+        if any(s.title in self.expected_titles and s.status in busy for s in rows):
             raise GeminiNotebookError(t("教材處理狀態尚未確認完成；已停止，不會重送。",
                                         "Source processing isn't confirmed complete; stopped without re-sending."))
+        self.failed_titles = {s.title for s in rows if s.title and s.status != SourceStatus.READY}
+        for s in rows:
+            if s.title in self.expected_titles and s.status != SourceStatus.READY:
+                print(t(f"  ⚠ 略過處理失敗的來源：{s.title}（在 Gemini Notebook 刪除它後重新執行即可重傳）",
+                        f"  ⚠ Skipping failed source: {s.title} (delete it in Gemini Notebook, then run again to retry)"))
         ready = {s.id: s.title for s in rows if s.id and s.title and s.status == SourceStatus.READY}
         self._original_urls = {s.id: getattr(s, "download_url", None) for s in rows if s.id in ready}
         return ready
@@ -556,6 +562,8 @@ def run_api_import(course_dir: Path, *, notebook_url: str | None = None,
             for source in plan.sources:
                 entry = records.get(source.digest, {})
                 remote_title = ready.get(entry.get("source_id"))
+                if entry.get("status") == "silent":
+                    continue
                 if remote_title is None or (entry.get("status") == "pending"
                                             and not upload_title_matches(entry["title"], remote_title)):
                     missing.append(source)
@@ -578,4 +586,8 @@ def run_api_import(course_dir: Path, *, notebook_url: str | None = None,
     if result.unverified:
         print(t(f"無法核對的舊紀錄：{result.unverified}。", f"Unverified legacy sources: {result.unverified}."))
     print(t(f"筆記本：{result.notebook_url}", f"Notebook: {result.notebook_url}"))
+    if result.skipped:
+        raise GeminiNotebookError(t(f"{result.skipped} 份教材未確認上傳，已略過並保留 pending 紀錄；請檢查 Gemini Notebook 後再執行。",
+                                    f"{result.skipped} source(s) weren't confirmed and were skipped (pending records kept); "
+                                    "check Gemini Notebook, then run again."))
     return result

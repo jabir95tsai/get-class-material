@@ -28,6 +28,8 @@ class Source:
     digest: str
     title: str
     content_digest: str | None = None
+    # Path is still the unsplit video; split it only if this part must be uploaded again.
+    placeholder: bool = False
 
 
 @dataclass
@@ -36,6 +38,7 @@ class ImportPlan:
     sources: list[Source] = field(default_factory=list)
     skipped: list[tuple[str, str]] = field(default_factory=list)
     _video_parts: Path | None = field(default=None, repr=False)
+    _split_videos: dict[str, list[Path]] = field(default_factory=dict, repr=False)
 
     def print_skipped(self, *, show_details: bool = False) -> None:
         if not self.skipped:
@@ -59,9 +62,12 @@ class ImportResult:
     unchanged: int = 0
     notebook_url: str = ""
     unverified: int = 0
+    skipped: int = 0
 
 
 class NotebookAdapter(Protocol):
+    failed_titles: set[str]  # Remote sources that failed processing; filled by ready_sources().
+
     def open_notebook(self, url: str | None, title: str) -> str: ...
     def ready_sources(self) -> dict[str, str]: ...
     def matches_original(self, source_id: str, source: Source) -> bool: ...

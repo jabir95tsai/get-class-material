@@ -136,7 +136,7 @@ class APITests(unittest.TestCase):
         self.plan = build_import_plan(self.root)
         self.api = FakeAPI()
         self.enterContext(patch.dict("sys.modules", {"notebooklm.types": SimpleNamespace(SourceStatus=STATUS)}))
-        self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        self.out = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
 
     def adapter(self, **kwargs):
         return GeminiNotebookAPIAdapter({s.title for s in self.plan.sources},
@@ -154,17 +154,19 @@ class APITests(unittest.TestCase):
 
     def test_timeout_keeps_pending_then_reconciles_without_upload(self):
         self.api.fail_wait = True
-        with self.assertRaisesRegex(GeminiNotebookError, "pending"):
-            self.run_import()
+        self.assertEqual(self.run_import().skipped, 1)
+        self.assertIn("pending", self.out.getvalue())
         self.api.fail_wait = False
         self.assertEqual(self.run_import().unchanged, 1)
         self.assertEqual(self.api.uploads, 1)
 
     def test_missing_pending_upload_is_retried_only_on_next_run(self):
         self.api.fail_upload = True
-        with self.assertRaises(GeminiNotebookError) as failure:
-            self.run_import()
+        with patch("ntu_cool_materials.gemini_notebook_api.api_client_context", return_value=self.api), \
+             self.assertRaisesRegex(GeminiNotebookError, "略過") as failure:
+            run_api_import(self.root, notebook_url=URL)
         self.assertNotIn("secret", str(failure.exception))
+        self.assertNotIn("secret", self.out.getvalue())
         self.assertEqual(self.api.uploads, 1)
         self.api.fail_upload = False
         self.assertEqual(self.run_import().uploaded, 1)
@@ -172,8 +174,7 @@ class APITests(unittest.TestCase):
 
     def test_pending_without_id_is_recovered_from_verified_remote_content(self):
         self.api.fail_upload = True
-        with self.assertRaises(GeminiNotebookError):
-            self.run_import()
+        self.assertEqual(self.run_import().skipped, 1)
         self.api.fail_upload = False
         source = self.plan.sources[0]
         self.api.rows.append(SimpleNamespace(id="recovered", title=source.title, status=2))
@@ -189,12 +190,11 @@ class APITests(unittest.TestCase):
         (self.root / "lecture.md").write_text("Revised material", encoding="utf-8")
         self.plan = build_import_plan(self.root)
         self.api.fail_upload = True
-        with self.assertRaises(GeminiNotebookError):
-            self.run_import()
+        self.assertEqual(self.run_import().skipped, 1)
         self.api.fail_upload = False
         self.api.rows.append(SimpleNamespace(id="unverified", title="lecture (2).md", status=2))
-        with self.assertRaisesRegex(GeminiNotebookError, "先前上傳結果不明"):
-            self.run_import()
+        self.assertEqual(self.run_import().skipped, 1)
+        self.assertIn("先前上傳結果不明", self.out.getvalue())
         with patch("ntu_cool_materials.gemini_notebook_api.api_client_context", return_value=self.api):
             with self.assertRaises(GeminiNotebookError):
                 run_api_import(self.root, notebook_url=URL, verify_only=True)
@@ -208,11 +208,13 @@ class APITests(unittest.TestCase):
                 import_plan(self.plan, adapter, notebook_url=URL.replace("owned", "featured"))
         self.assertEqual(self.api.uploads, 0)
 
-    def test_same_title_error_source_refuses_duplicate(self):
+    def test_same_title_error_source_is_skipped_and_reupload_gets_new_name(self):
         self.api.rows = [SimpleNamespace(id="failed", title=self.plan.sources[0].title, status=3)]
-        with self.assertRaisesRegex(GeminiNotebookError, "狀態錯誤"):
-            self.run_import()
-        self.assertEqual(self.api.uploads, 0)
+        self.assertEqual(self.run_import().uploaded, 1)
+        self.assertIn("略過處理失敗的來源", self.out.getvalue())
+        self.assertEqual([r.title for r in self.api.rows], ["lecture.md", "lecture (2).md"])
+        self.assertEqual(self.run_import().unchanged, 1)
+        self.assertEqual(self.api.uploads, 1)
 
     def test_capacity_counts_all_api_sources(self):
         self.api.rows = [SimpleNamespace(id=str(i), title=str(i), status=2) for i in range(50)]

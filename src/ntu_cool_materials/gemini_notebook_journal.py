@@ -28,7 +28,7 @@ def read_state(path: Path) -> dict:
             if not isinstance(record.get("sources"), dict):
                 raise ValueError
             for entry in record["sources"].values():
-                if entry.get("status") not in {"pending", "complete"} or not isinstance(entry.get("title"), str):
+                if entry.get("status") not in {"pending", "complete", "silent"} or not isinstance(entry.get("title"), str):
                     raise ValueError
                 if "source_id" in entry and (not isinstance(entry["source_id"], str) or not entry["source_id"]):
                     raise ValueError

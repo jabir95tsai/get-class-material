@@ -27,6 +27,7 @@ OTHER_URL = "https://notebooklm.google.com/notebook/other-notebook"
 class FakeAdapter:
     def __init__(self):
         self.ready = {}
+        self.failed_titles = set()
         self.calls = []
         self.open_calls = []
         self.fail = False
@@ -179,6 +180,74 @@ class GeminiNotebookTests(unittest.TestCase):
                 check=True, capture_output=True,
             )
 
+    @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg required")
+    def test_silent_media_is_recorded_and_never_uploaded(self):
+        for name, audio in (("quiet.mp4", "anullsrc=r=44100:cl=mono"), ("talk.mp4", "sine=frequency=440")):
+            subprocess.run(
+                ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24",
+                 "-f", "lavfi", "-i", audio, "-t", "2", "-c:v", "libx264", "-c:a", "aac", str(self.root / name)],
+                check=True, capture_output=True,
+            )
+        adapter = FakeAdapter()
+        plan = build_import_plan(self.root)
+        result = import_plan(plan, adapter)
+        self.assertEqual((result.uploaded, result.skipped), (1, 0))
+        self.assertEqual([title for title, _ in adapter.calls], ["talk.mp4"])
+        records = json.loads((self.root / STATE_NAME).read_text(encoding="utf-8"))["notebooks"][URL]["sources"]
+        self.assertEqual(sorted(e["status"] for e in records.values()), ["complete", "silent"])
+        with patch("ntu_cool_materials.gemini_notebook_plan.subprocess.run") as run:
+            self.assertEqual(import_plan(plan, adapter).unchanged, 1)
+        self.assertFalse(run.called)
+        self.assertEqual(len(adapter.calls), 1)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg tools required")
+    def test_uploaded_split_video_is_not_split_again_until_a_part_is_missing(self):
+        video = self.root / "lecture.mp4"
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24",
+             "-t", "4", "-c:v", "libx264", "-g", "12", str(video)],
+            check=True, capture_output=True,
+        )
+        adapter = FakeAdapter()
+        with patch("ntu_cool_materials.gemini_notebook_plan.MAX_FILE_BYTES", video.stat().st_size * 2 // 3):
+            first = build_import_plan(self.root)
+            self.assertEqual(import_plan(first, adapter).uploaded, len(first.sources))
+            with patch("ntu_cool_materials.gemini_notebook_plan.subprocess.run", wraps=subprocess.run) as run:
+                plan = build_import_plan(self.root)
+                self.assertFalse(run.called)
+                self.assertEqual([s.digest for s in plan.sources], [s.digest for s in first.sources])
+                self.assertTrue(all(s.placeholder for s in plan.sources))
+                self.assertEqual(import_plan(plan, adapter).unchanged, len(plan.sources))
+                self.assertFalse(run.called)
+                # Part 1 vanished remotely: only that part is re-split and re-sent.
+                del adapter.ready["source-1"]
+                self.assertEqual(import_plan(plan, adapter).uploaded, 1)
+                self.assertTrue(run.called)
+        self.assertEqual(adapter.calls[-1][1], first.sources[0].path.read_bytes())
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg tools required")
+    def test_large_vp9_video_is_reencoded_to_h264_parts(self):
+        video = self.root / "lecture.mp4"
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24",
+             "-t", "4", "-c:v", "libvpx-vp9", "-g", "12", str(video)],
+            check=True, capture_output=True,
+        )
+        limit = video.stat().st_size * 2 // 3
+        with patch("ntu_cool_materials.gemini_notebook_plan.MAX_FILE_BYTES", limit), \
+             patch("ntu_cool_materials.gemini_notebook_plan.subprocess.run", wraps=subprocess.run) as run:
+            plan = build_import_plan(self.root)
+        self.assertGreaterEqual(len(plan.sources), 2, plan.skipped)
+        ffmpeg = [call.args[0] for call in run.call_args_list if call.args[0][0] == "ffmpeg"]
+        self.assertFalse(any("copy" in cmd for cmd in ffmpeg))
+        for source in plan.sources:
+            codec = subprocess.run(
+                ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name",
+                 "-of", "default=noprint_wrappers=1:nokey=1", str(source.path)],
+                check=True, capture_output=True, text=True,
+            ).stdout.strip()
+            self.assertEqual(codec, "h264")
+
     def test_cli_media_flags(self):
         from ntu_cool_materials.cli import _build_parser
         parser = _build_parser()
@@ -263,14 +332,14 @@ class GeminiNotebookTests(unittest.TestCase):
         browser = FakeAdapter()
         browser.fail = True
         plan = build_import_plan(self.root)
-        with self.assertRaises(GeminiNotebookError) as caught:
-            import_plan(plan, browser)
-        self.assertNotIn("private-login", str(caught.exception))
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(import_plan(plan, browser).skipped, 1)
+        self.assertNotIn("private-login", output.getvalue())
         state = json.loads((self.root / STATE_NAME).read_text(encoding="utf-8"))
         self.assertEqual(state["notebooks"][URL]["sources"][plan.sources[0].digest]["status"], "pending")
         browser.fail = False
-        with self.assertRaises(GeminiNotebookError):
-            import_plan(plan, browser)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(import_plan(plan, browser).skipped, 1)
         self.assertEqual(len(browser.calls), 1)
         # The server eventually finished; reconcile without reuploading.
         browser.ready["source-1"] = plan.sources[0].title

@@ -1,8 +1,11 @@
 """Build local Gemini Notebook import plans and prepare temporary video parts."""
 from __future__ import annotations
 
+import contextlib
+import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -12,27 +15,33 @@ from pathlib import Path
 
 from .core.naming import sanitize_component
 from .i18n import t
+from .gemini_notebook_journal import STATE_NAME, read_state
 from .gemini_notebook_models import ANNOUNCEMENT_PATHS, GeminiNotebookError, ImportPlan, Source
 from .spinner import spinner
-from .storage import sha256_file
+from .storage import atomic_write_text, sha256_file
 
 
+# Original video digest -> each part's digest, so fully uploaded videos aren't split on every run.
+PART_CACHE_NAME = ".notebooklm-video-parts.json"
 DOCUMENT_TYPES = {".pdf", ".txt", ".md", ".docx", ".pptx", ".epub"}
 MEDIA_TYPES = {".mp3", ".wav", ".m4a", ".mp4", ".aac", ".ogg", ".opus"}
 MAX_FILE_BYTES = 200_000_000
 
 
 def _split_video(path: Path, output: Path, size: int) -> list[Path]:
-    duration = float(subprocess.run(
-        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
-         "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+    probe = json.loads(subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "V:0",
+         "-show_entries", "stream=codec_name:format=duration", "-of", "json", str(path)],
         check=True, capture_output=True, text=True,
     ).stdout)
+    duration = float(probe.get("format", {}).get("duration", ""))
     if not math.isfinite(duration) or duration <= 0:
         raise ValueError("Invalid video duration")
+    codec = (probe.get("streams") or [{}])[0].get("codec_name")
 
     initial_seconds = duration / math.ceil(size / MAX_FILE_BYTES)
-    for stream_copy in (True, False):
+    # VP9 is re-encoded to H.264; keep it so re-splits reproduce the part digests already uploaded.
+    for stream_copy in (True, False) if codec != "vp9" else (False,):
         seconds = initial_seconds
         for _ in range(6):
             interval = f"{seconds:.6f}"
@@ -63,6 +72,78 @@ def _split_video(path: Path, output: Path, size: int) -> list[Path]:
     raise ValueError("Could not produce video parts within the upload limit")
 
 
+def _split_into_plan(plan: ImportPlan, path: Path, relative: str, digest: str) -> list[Path]:
+    """Split a video into the plan's temporary folder, once per video."""
+    if digest in plan._split_videos:
+        return plan._split_videos[digest]
+    if plan._video_parts is None:
+        plan._video_parts = Path(tempfile.mkdtemp(prefix="ntucool-video-parts-"))
+        weakref.finalize(plan, shutil.rmtree, plan._video_parts, ignore_errors=True)
+    output = Path(tempfile.mkdtemp(dir=plan._video_parts))
+    size = path.stat().st_size
+    with spinner(t(f"  正在分割 {relative}（{size / 1_000_000:.1f} MB）",
+                   f"  Splitting {relative} ({size / 1_000_000:.1f} MB)")):
+        parts = _split_video(path, output, size)
+    if sha256_file(path) != digest:
+        raise ValueError("Video changed during splitting")
+    plan._split_videos[digest] = parts
+    return parts
+
+
+def is_silent(path: Path) -> bool:
+    """True when a media file's audio never rises above -60 dB; Gemini Notebook fails to process those."""
+    if path.suffix.lower() not in MEDIA_TYPES:
+        return False
+    try:
+        probe = subprocess.run(
+            ["ffmpeg", "-nostdin", "-i", str(path), "-map", "0:a:0", "-vn", "-af", "volumedetect", "-f", "null", "-"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+    except OSError:
+        return False
+    # No audio track or an ffmpeg failure is not proof of silence, so upload as before.
+    match = re.search(r"max_volume: (-?[\d.]+|-inf) dB", probe.stderr)
+    return probe.returncode == 0 and match is not None and float(match.group(1)) <= -60
+
+
+def _read_part_digests(root: Path) -> dict[str, list[str]]:
+    digests = json.loads((root / PART_CACHE_NAME).read_text(encoding="utf-8"))
+    if not isinstance(digests, dict):
+        raise ValueError("Malformed video part cache")
+    return digests
+
+
+def save_part_digests(plan: ImportPlan) -> None:
+    """Remember how each video was split; only real imports call this, so dry runs write nothing."""
+    split: dict[str, list[str]] = {}
+    for source in plan.sources:  # Parts are listed in order, so list position is the part index.
+        if source.content_digest and source.digest.count(":") == 2:
+            split.setdefault(source.digest.split(":")[0], []).append(source.content_digest)
+    if not split:
+        return
+    try:
+        digests = _read_part_digests(plan.root)
+    except (OSError, ValueError):
+        digests = {}
+    if any(digests.get(key) != value for key, value in split.items()):
+        with contextlib.suppress(OSError):  # The cache only saves time; never fail an import on it.
+            atomic_write_text(plan.root / PART_CACHE_NAME, json.dumps({**digests, **split}, indent=1))
+
+
+def materialize_part(plan: ImportPlan, source: Source) -> Source | None:
+    """Split a placeholder's video now; None if the part can't be reproduced byte for byte."""
+    original_digest, index, _ = source.digest.split(":")
+    relative = source.relative_path.rsplit(" (part ", 1)[0]
+    try:
+        parts = _split_into_plan(plan, source.path, relative, original_digest)
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        return None
+    part = parts[int(index) - 1] if int(index) <= len(parts) else None
+    if part is None or sha256_file(part) != source.content_digest:
+        return None
+    return replace(source, path=part, placeholder=False)
+
+
 def build_import_plan(course_dir: Path, *, include_media: bool = True) -> ImportPlan:
     """Scan and hash candidates, preparing temporary parts for oversized MP4s."""
     root = course_dir.expanduser().resolve()
@@ -72,6 +153,13 @@ def build_import_plan(course_dir: Path, *, include_media: bool = True) -> Import
     print(t(f"Gemini Notebook：正在掃描並準備教材（{root.name}）…",
             f"Gemini Notebook: scanning and preparing materials ({root.name})…"), flush=True)
     plan = ImportPlan(root)
+    try:
+        part_digests = _read_part_digests(root)
+        state = read_state(root / STATE_NAME)
+        completed = {key for record in state["notebooks"].values()
+                     for key, entry in record["sources"].items() if entry["status"] in ("complete", "silent")}
+    except (OSError, ValueError, GeminiNotebookError):
+        part_digests, completed = {}, set()
     allowed = DOCUMENT_TYPES | (MEDIA_TYPES if include_media else set())
     seen: set[str] = set()
     used_titles: set[str] = set()
@@ -120,31 +208,29 @@ def build_import_plan(course_dir: Path, *, include_media: bool = True) -> Import
                 suffix = path.suffix.lower()
             uploads = [Source(path, relative, digest, base_title)]
             if split_video:
-                try:
-                    if plan._video_parts is None:
-                        plan._video_parts = Path(tempfile.mkdtemp(prefix="ntucool-video-parts-"))
-                        weakref.finalize(plan, shutil.rmtree, plan._video_parts, ignore_errors=True)
-                    output = Path(tempfile.mkdtemp(dir=plan._video_parts))
-                    with spinner(t(f"  正在分割 {relative}（{size / 1_000_000:.1f} MB）",
-                                   f"  Splitting {relative} ({size / 1_000_000:.1f} MB)")):
-                        video_parts = _split_video(path, output, size)
-                    if sha256_file(path) != digest:
-                        raise ValueError("Video changed during splitting")
-                    uploads = []
-                    for index, part in enumerate(video_parts, 1):
-                        content_digest = sha256_file(part)
-                        uploads.append(Source(
-                            part, f"{relative} (part {index})", f"{digest}:{index}:{content_digest}",
-                            f"{label} - part {index}.mp4", content_digest,
-                        ))
-                except FileNotFoundError:
-                    plan.skipped.append((relative, t("影片分割需要 ffmpeg 和 ffprobe，請確認檔案及工具可用",
-                                                     "Video splitting requires ffmpeg and ffprobe; check the file and tools")))
-                    continue
-                except (OSError, ValueError, subprocess.CalledProcessError):
-                    plan.skipped.append((relative, t("影片分割失敗，無法產生符合 200 MB 上限的分段",
-                                                     "Video splitting failed to produce parts within 200 MB")))
-                    continue
+                cached = part_digests.get(digest)
+                # Every part already uploaded: skip ffmpeg and split later only if a part must be re-sent.
+                if cached and all(f"{digest}:{i}:{c}" in completed for i, c in enumerate(cached, 1)):
+                    uploads = [Source(path, f"{relative} (part {i})", f"{digest}:{i}:{c}",
+                                      f"{label} - part {i}.mp4", c, placeholder=True)
+                               for i, c in enumerate(cached, 1)]
+                else:
+                    try:
+                        uploads = []
+                        for index, part in enumerate(_split_into_plan(plan, path, relative, digest), 1):
+                            content_digest = sha256_file(part)
+                            uploads.append(Source(
+                                part, f"{relative} (part {index})", f"{digest}:{index}:{content_digest}",
+                                f"{label} - part {index}.mp4", content_digest,
+                            ))
+                    except FileNotFoundError:
+                        plan.skipped.append((relative, t("影片分割需要 ffmpeg 和 ffprobe，請確認檔案及工具可用",
+                                                         "Video splitting requires ffmpeg and ffprobe; check the file and tools")))
+                        continue
+                    except (OSError, ValueError, subprocess.CalledProcessError):
+                        plan.skipped.append((relative, t("影片分割失敗，無法產生符合 200 MB 上限的分段",
+                                                         "Video splitting failed to produce parts within 200 MB")))
+                        continue
             seen.add(digest)
             for source in uploads:
                 title = source.title
