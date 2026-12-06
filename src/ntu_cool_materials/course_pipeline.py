@@ -27,6 +27,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.parse
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -91,6 +92,20 @@ class CoursePlan:
     file_metadata: dict[str, dict[str, Any]] = field(default_factory=dict)
     linked_file_ids: set[str] = field(default_factory=set)
     course_files: WeekPlan | None = None
+    # Cloud-only storage: course-relative path -> (size, sha256) of files kept only in the cloud.
+    remote_files: Mapping[str, tuple[int, str | None]] | None = None
+    # (old, new) paths of retired course-files copies, so a cloud copy can make the same move.
+    retired: list[tuple[Path, Path]] = field(default_factory=list)
+
+    def has(self, path: Path) -> bool:
+        """The file is here, or (cloud-only storage) in the cloud copy of the course."""
+        if path.is_file():
+            return True
+        try:
+            relative = path.resolve().relative_to(self.course_dir.resolve()).as_posix()
+        except ValueError:
+            return False
+        return relative in (self.remote_files or {})
 
 
 @dataclass
@@ -193,8 +208,13 @@ def save_announcements(plan: CoursePlan, client: CanvasSessionClient) -> StageSt
 
 # ---- planning ----
 
-def plan_course(client: CanvasSessionClient, course_id: str, output_dir: Path) -> CoursePlan:
-    """Fetch modules, reserve on-disk paths and migrate legacy week layouts."""
+def plan_course(client: CanvasSessionClient, course_id: str, output_dir: Path,
+                prepare: Callable[[Path], Mapping[str, tuple[int, str | None]] | None] | None = None) -> CoursePlan:
+    """Fetch modules, reserve on-disk paths and migrate legacy week layouts.
+
+    ``prepare`` runs once the course folder exists and before its record is opened;
+    cloud-only storage uses it to fetch the record and list the cloud copy.
+    """
     course = client.get_course(course_id)
     modules = list(client.list_paginated(
         f"/api/v1/courses/{urllib.parse.quote(str(course_id), safe='')}/modules",
@@ -204,6 +224,8 @@ def plan_course(client: CanvasSessionClient, course_id: str, output_dir: Path) -
     course_dir = (output_dir / course_directory_name(course)).resolve()
     course_dir.mkdir(parents=True, exist_ok=True)
     plan = CoursePlan(course=course, course_id=str(course_id), course_dir=course_dir)
+    if prepare is not None:
+        plan.remote_files = prepare(course_dir)
     relevant_types = {"File", "Page", "ExternalUrl", "ExternalTool"}
     for index, module in enumerate(modules, start=1):
         items = module.get("items")
@@ -295,7 +317,7 @@ def _download_signed_url(url: str, target: Path) -> None:
 
 
 def _manifest(plan: CoursePlan) -> ManifestStore:
-    return ManifestStore(plan.course_dir / ".ntu_cool_materials.sqlite3")
+    return ManifestStore(plan.course_dir / ".ntu_cool_materials.sqlite3", remote=plan.remote_files)
 
 
 def _artifact_key(week: WeekPlan, kind: str, source_id) -> str:
@@ -374,9 +396,10 @@ def _reuse_files_copy(store, course_dir, fid, key, target, version):
     if row is None:
         return None
     old = Path(row["path"])
-    if old.resolve().parent != course_dir.resolve() / "files" or old == target or old.is_symlink() or not old.is_file():
+    if (old.resolve().parent != course_dir.resolve() / "files" or old == target or old.is_symlink()
+            or not (old.is_file() or store.remote_copy(old))):
         return None
-    if not target.exists() and store.artifact_current(old_key, old, version, verify_hash=True):
+    if old.is_file() and not target.exists() and store.artifact_current(old_key, old, version, verify_hash=True):
         target.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=target.parent) as stage:
             staged = Path(stage) / target.name
@@ -386,19 +409,29 @@ def _reuse_files_copy(store, course_dir, fid, key, target, version):
     return old
 
 
-def _retire_files_copy(store, fid, path):
-    """Keep the prior copy recoverable, outside the active material scan."""
+def _retire_files_copy(store, fid, path) -> list[tuple[Path, Path]]:
+    """Keep the prior copy recoverable, outside the active material scan; return the moves made.
+
+    A copy that exists only in the cloud is not touched here: the returned moves tell the cloud what to do.
+    """
     row = store.artifact(f"course-files:file:{fid}")
     if not store.artifact_current(row["key"], path, row["version"], verify_hash=True):
-        return
+        return []
     archive = path.parent.parent / ".previous-course-files"
-    archive.mkdir(exist_ok=True)
-    saved = Path(tempfile.mkdtemp(dir=archive))
+    if path.is_file():
+        archive.mkdir(exist_ok=True)
+        saved = Path(tempfile.mkdtemp(dir=archive))
+    else:
+        saved = archive / os.urandom(6).hex()
+    moving = [path]
     if path.suffix.lower() in SPREADSHEET_TYPES:
         sidecar = markdown_path_for(path)
-        if sidecar.is_file() and not store.has_artifact_path(sidecar):
-            sidecar.rename(saved / sidecar.name)
-    path.rename(saved / path.name)
+        if (sidecar.is_file() or store.remote_copy(sidecar)) and not store.has_artifact_path(sidecar):
+            moving.insert(0, sidecar)
+    for old in moving:
+        if old.is_file():
+            old.rename(saved / old.name)
+    return [(old, saved / old.name) for old in moving]
 
 
 def download_files(plan: CoursePlan, client: CanvasSessionClient, *, only_unlisted: bool = False) -> StageStats:
@@ -488,9 +521,9 @@ def download_files(plan: CoursePlan, client: CanvasSessionClient, *, only_unlist
                 expired.stage_stats = stats
                 raise expired
         for key, (fid, old, target, version) in previous_files.items():
-            if old.is_file() and store.artifact_current(key, target, version, verify_hash=True):
+            if store.artifact_current(key, target, version, verify_hash=True):
                 try:
-                    _retire_files_copy(store, fid, old)
+                    plan.retired.extend(_retire_files_copy(store, fid, old))
                 except OSError as exc:
                     stats.failed.append(f"{old.name}: {exc}")
     return stats
@@ -683,7 +716,8 @@ def download_youtube(
                 if (store.artifact_current(key, target, vid, verify_hash=plan.verify_files)
                         or _adopt_legacy(store, key, target, vid, _valid_video)):
                     stats.skipped += 1
-                    existing[vid] = target
+                    if target.is_file():
+                        existing[vid] = target
                     continue
                 jobs.setdefault(vid, []).append((key, target))
         if not jobs:
@@ -1263,7 +1297,7 @@ def _write_course_overview(plan: CoursePlan) -> Path:
         "課程教材總覽。單元與課程檔案列在下方，並連到本機檔案。",
         "",
     ]
-    if (plan.course_dir / "announcements" / "announcements.md").exists():
+    if plan.has(plan.course_dir / "announcements" / "announcements.md"):
         lines.extend(["## 公告", "", "- [公告全文](announcements/announcements.md)", ""])
     sections = plan.weeks + ([plan.course_files] if plan.course_files else [])
     for week in sections:
@@ -1288,7 +1322,7 @@ def _write_course_overview(plan: CoursePlan) -> Path:
                 path = week.week_dir / f"{sanitize_teacher_title(title)}.mp4"
             else:
                 continue
-            if path.is_file():
+            if plan.has(path):
                 rel = path.resolve().relative_to(plan.course_dir.resolve()).as_posix()
                 suffix = path.suffix.lower().lstrip(".")
                 bucket = suffix if suffix in per_type else "other"
@@ -1324,6 +1358,7 @@ def download_course(
     skip_youtube: bool = False, skip_cool_videos: bool = False,
     sso_timeout_sec: int = 600,
     verify_files: bool = False, workers: int = 3,
+    prepare: Callable[[Path], Mapping[str, tuple[int, str | None]] | None] | None = None,
 ) -> CoursePlan:
     """Download course materials using the saved headers or a refreshed session.
 
@@ -1402,7 +1437,7 @@ def download_course(
         # where we'd see the 401. Wrap it in the same retry helper as the
         # download stages.
         plan = _api_call_with_session_retry(
-            lambda c: plan_course(c, course_id, output_dir),
+            lambda c: plan_course(c, course_id, output_dir, prepare),
             t("plan", "plan"),
         )
         plan.verify_files = verify_files

@@ -11,7 +11,9 @@ import subprocess
 import tempfile
 import weakref
 from dataclasses import replace
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from .core.naming import sanitize_component
 from .i18n import t
@@ -130,10 +132,28 @@ def save_part_digests(plan: ImportPlan) -> None:
             atomic_write_text(plan.root / PART_CACHE_NAME, json.dumps({**digests, **split}, indent=1))
 
 
+def _original_relative(source: Source) -> str:
+    return source.relative_path.rsplit(" (part ", 1)[0] if source.digest.count(":") == 2 else source.relative_path
+
+
+def materialize(plan: ImportPlan, source: Source) -> Source | None:
+    """Download and/or split a placeholder now; None if it can't be reproduced byte for byte."""
+    try:
+        if not source.path.is_file() and plan.fetch is not None:
+            plan.fetch(_original_relative(source))
+        if source.digest.count(":") == 2:
+            return materialize_part(plan, source)
+        if sha256_file(source.path) != source.digest:
+            return None
+    except OSError:
+        return None
+    return replace(source, placeholder=False)
+
+
 def materialize_part(plan: ImportPlan, source: Source) -> Source | None:
     """Split a placeholder's video now; None if the part can't be reproduced byte for byte."""
     original_digest, index, _ = source.digest.split(":")
-    relative = source.relative_path.rsplit(" (part ", 1)[0]
+    relative = _original_relative(source)
     try:
         parts = _split_into_plan(plan, source.path, relative, original_digest)
     except (OSError, ValueError, subprocess.CalledProcessError):
@@ -144,15 +164,29 @@ def materialize_part(plan: ImportPlan, source: Source) -> Source | None:
     return replace(source, path=part, placeholder=False)
 
 
-def build_import_plan(course_dir: Path, *, include_media: bool = True) -> ImportPlan:
-    """Scan and hash candidates, preparing temporary parts for oversized MP4s."""
+def _walk_order(relative: str) -> tuple[tuple[int, str], ...]:
+    """Sort key matching a sorted top-down os.walk: a folder's files come before its subfolders."""
+    parts = relative.split("/")
+    return (*((1, part) for part in parts[:-1]), (0, parts[-1]))
+
+
+def build_import_plan(course_dir: Path, *, include_media: bool = True,
+                      remote: dict[str, dict[str, Any]] | None = None,
+                      fetch: Callable[[str], None] | None = None) -> ImportPlan:
+    """Scan and hash candidates, preparing temporary parts for oversized MP4s.
+
+    ``remote`` lists the course's Google Drive copy (course-relative path -> metadata with
+    ``id``, ``size`` and ``sha256Checksum``). Files only there become placeholders that
+    ``fetch`` downloads when they must be uploaded.
+    """
     root = course_dir.expanduser().resolve()
     if not root.is_dir():
         raise GeminiNotebookError(t("教材資料夾不存在；請指定一門課的資料夾。",
                                     "The materials folder doesn't exist; point at one course's folder."))
     print(t(f"Gemini Notebook：正在掃描並準備教材（{root.name}）…",
             f"Gemini Notebook: scanning and preparing materials ({root.name})…"), flush=True)
-    plan = ImportPlan(root)
+    plan = ImportPlan(root, fetch=fetch, drive_links=remote is not None)
+    remote = remote or {}
     try:
         part_digests = _read_part_digests(root)
         state = read_state(root / STATE_NAME)
@@ -167,78 +201,95 @@ def build_import_plan(course_dir: Path, *, include_media: bool = True) -> Import
         raise GeminiNotebookError(t("無法讀取教材資料夾，請檢查檔案存取權。",
                                     "Can't read the materials folder; check file permissions.")) from exc
 
+    candidates: dict[str, Path] = {}
     for directory, dirs, files in os.walk(root, followlinks=False, onerror=fail_scan):
         dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d != "metadata"
                          and not (Path(directory) / d).is_symlink()
                          and not (getattr((Path(directory) / d).stat(), "st_file_attributes", 0) & 0x400)
                          and (Path(directory) / d).resolve().is_relative_to(root))
-        for name in sorted(files):
-            path = Path(directory) / name
-            relative = path.relative_to(root).as_posix()
-            if name.startswith(".") or relative == "course_overview.md":
-                continue
-            if path.is_symlink() or not path.resolve().is_relative_to(root):
-                plan.skipped.append((relative, t("連結檔案", "link")))
-                continue
-            if path.suffix.lower() not in allowed:
-                reason = (t("已用 --gemini-notebook-no-media 略過影音檔", "media skipped by --gemini-notebook-no-media")
-                          if path.suffix.lower() in MEDIA_TYPES
-                          else t("Gemini Notebook 不支援的格式", "format Gemini Notebook doesn't support"))
-                plan.skipped.append((relative, reason))
-                continue
-            size = path.stat().st_size
-            split_video = size > MAX_FILE_BYTES and path.suffix.lower() == ".mp4"
-            if not size or (size > MAX_FILE_BYTES and not split_video):
-                reason = t("空檔案", "empty file") if not size else t("超過 200 MB", "over 200 MB")
-                plan.skipped.append((relative, reason))
-                continue
-            digest = sha256_file(path)
-            if digest in seen:
-                plan.skipped.append((relative, t("內容相同", "duplicate content")))
-                continue
-            parts = Path(relative).with_suffix("").parts
-            if len(parts) >= 2 and parts[-1].casefold() == parts[-2].casefold():
-                parts = parts[:-1]
-            label = sanitize_component(" - ".join(parts), max_length=90)
-            if relative in ANNOUNCEMENT_PATHS or label == "announcements":
-                base_title = "announcements"
-                suffix = ""
+        for name in files:
+            candidates[(Path(directory) / name).relative_to(root).as_posix()] = Path(directory) / name
+    for relative in remote:
+        parts = relative.split("/")
+        if not any(part.startswith(".") or part == "metadata" for part in parts[:-1]):
+            candidates.setdefault(relative, root.joinpath(*parts))
+
+    for relative in sorted(candidates, key=_walk_order):
+        path = candidates[relative]
+        name = path.name
+        local = path.exists() or path.is_symlink()
+        cloud = remote.get(relative)
+        if name.startswith(".") or relative == "course_overview.md":
+            continue
+        if local and (path.is_symlink() or not path.resolve().is_relative_to(root)):
+            plan.skipped.append((relative, t("連結檔案", "link")))
+            continue
+        if path.suffix.lower() not in allowed:
+            reason = (t("已用 --gemini-notebook-no-media 略過影音檔", "media skipped by --gemini-notebook-no-media")
+                      if path.suffix.lower() in MEDIA_TYPES
+                      else t("Gemini Notebook 不支援的格式", "format Gemini Notebook doesn't support"))
+            plan.skipped.append((relative, reason))
+            continue
+        size = path.stat().st_size if local else int(cloud["size"])
+        split_video = size > MAX_FILE_BYTES and path.suffix.lower() == ".mp4"
+        if not size or (size > MAX_FILE_BYTES and not split_video):
+            reason = t("空檔案", "empty file") if not size else t("超過 200 MB", "over 200 MB")
+            plan.skipped.append((relative, reason))
+            continue
+        if not local and not cloud.get("sha256Checksum"):
+            fetch(relative)  # Drive gave no checksum to plan with
+            local = True
+        digest = sha256_file(path) if local else cloud["sha256Checksum"]
+        # Only bytes Drive holds unchanged can be added by link.
+        drive_id = cloud["id"] if cloud and cloud.get("sha256Checksum") == digest else None
+        if digest in seen:
+            plan.skipped.append((relative, t("內容相同", "duplicate content")))
+            continue
+        parts = Path(relative).with_suffix("").parts
+        if len(parts) >= 2 and parts[-1].casefold() == parts[-2].casefold():
+            parts = parts[:-1]
+        label = sanitize_component(" - ".join(parts), max_length=90)
+        if relative in ANNOUNCEMENT_PATHS or label == "announcements":
+            base_title = "announcements"
+            suffix = ""
+        else:
+            base_title = f"{label}{path.suffix.lower()}"
+            suffix = path.suffix.lower()
+        uploads = [Source(path, relative, digest, base_title, placeholder=not local, drive_id=drive_id)]
+        if split_video:
+            cached = part_digests.get(digest)
+            # Every part already uploaded: skip ffmpeg and split later only if a part must be re-sent.
+            if cached and all(f"{digest}:{i}:{c}" in completed for i, c in enumerate(cached, 1)):
+                uploads = [Source(path, f"{relative} (part {i})", f"{digest}:{i}:{c}",
+                                  f"{label} - part {i}.mp4", c, placeholder=True)
+                           for i, c in enumerate(cached, 1)]
             else:
-                base_title = f"{label}{path.suffix.lower()}"
-                suffix = path.suffix.lower()
-            uploads = [Source(path, relative, digest, base_title)]
-            if split_video:
-                cached = part_digests.get(digest)
-                # Every part already uploaded: skip ffmpeg and split later only if a part must be re-sent.
-                if cached and all(f"{digest}:{i}:{c}" in completed for i, c in enumerate(cached, 1)):
-                    uploads = [Source(path, f"{relative} (part {i})", f"{digest}:{i}:{c}",
-                                      f"{label} - part {i}.mp4", c, placeholder=True)
-                               for i, c in enumerate(cached, 1)]
-                else:
-                    try:
-                        uploads = []
-                        for index, part in enumerate(_split_into_plan(plan, path, relative, digest), 1):
-                            content_digest = sha256_file(part)
-                            uploads.append(Source(
-                                part, f"{relative} (part {index})", f"{digest}:{index}:{content_digest}",
-                                f"{label} - part {index}.mp4", content_digest,
-                            ))
-                    except FileNotFoundError:
-                        plan.skipped.append((relative, t("影片分割需要 ffmpeg 和 ffprobe，請確認檔案及工具可用",
-                                                         "Video splitting requires ffmpeg and ffprobe; check the file and tools")))
-                        continue
-                    except (OSError, ValueError, subprocess.CalledProcessError):
-                        plan.skipped.append((relative, t("影片分割失敗，無法產生符合 200 MB 上限的分段",
-                                                         "Video splitting failed to produce parts within 200 MB")))
-                        continue
-            seen.add(digest)
-            for source in uploads:
-                title = source.title
-                title_stem = Path(title).stem if suffix else title
-                counter = 2
-                while title in used_titles:
-                    title = f"{title_stem} ({counter}){suffix}"
-                    counter += 1
-                used_titles.add(title)
-                plan.sources.append(replace(source, title=title))
+                try:
+                    if not local:
+                        fetch(relative)
+                    uploads = []
+                    for index, part in enumerate(_split_into_plan(plan, path, relative, digest), 1):
+                        content_digest = sha256_file(part)
+                        uploads.append(Source(
+                            part, f"{relative} (part {index})", f"{digest}:{index}:{content_digest}",
+                            f"{label} - part {index}.mp4", content_digest,
+                        ))
+                except FileNotFoundError:
+                    plan.skipped.append((relative, t("影片分割需要 ffmpeg 和 ffprobe，請確認檔案及工具可用",
+                                                     "Video splitting requires ffmpeg and ffprobe; check the file and tools")))
+                    continue
+                except (OSError, ValueError, subprocess.CalledProcessError):
+                    plan.skipped.append((relative, t("影片分割失敗，無法產生符合 200 MB 上限的分段",
+                                                     "Video splitting failed to produce parts within 200 MB")))
+                    continue
+        seen.add(digest)
+        for source in uploads:
+            title = source.title
+            title_stem = Path(title).stem if suffix else title
+            counter = 2
+            while title in used_titles:
+                title = f"{title_stem} ({counter}){suffix}"
+                counter += 1
+            used_titles.add(title)
+            plan.sources.append(replace(source, title=title))
     return plan

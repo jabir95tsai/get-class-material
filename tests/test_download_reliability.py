@@ -7,6 +7,7 @@ import json
 import tempfile
 import threading
 import unittest
+import unittest.mock
 import urllib.error
 from urllib.parse import urlsplit
 from pathlib import Path
@@ -343,6 +344,38 @@ class PipelineTests(unittest.TestCase):
             self.assertFalse(old.with_suffix(".xlsx.md").exists())
             self.assertEqual(p.download_files(week, self.client).skipped, 1)
             transfer.assert_called_once()
+
+    def test_cloud_only_copies_count_as_downloaded_and_retirement_is_reported(self):
+        info = {"id": 7, "display_name": "raw.pdf", "size": 3, "updated_at": "v"}
+        self.client.get_json.return_value = info
+        old = self.root / "files" / "raw.pdf"
+        old.parent.mkdir()
+        old.write_bytes(b"old")
+        with ManifestStore(self.root / ".ntu_cool_materials.sqlite3") as store:
+            store.artifact_path("course-files:file:7", old.parent, old.name)
+            store.record_artifact("course-files:file:7", old, p._canvas_file_version(info))
+        cloud = {"files/raw.pdf": (3, sha256_file(old))}
+        old.unlink()  # cloud-only storage: the old copy is only in Drive
+        def download(fid, target, headers, **kwargs):
+            target.parent.mkdir(exist_ok=True)
+            target.write_bytes(b"new")
+        week = self.plan([{"type": "File", "content_id": 7, "title": "Lecture"}])
+        week.remote_files = cloud
+        with patch.object(p, "_download_canvas_file", side_effect=download):
+            self.assertEqual(p.download_files(week, self.client).done, 1)
+        [(moved_from, moved_to)] = week.retired
+        self.assertEqual(moved_from.resolve(), old.resolve())
+        self.assertEqual((moved_to.parent.parent.name, moved_to.name), (".previous-course-files", "raw.pdf"))
+        self.assertFalse(moved_to.parent.exists())  # the move is for Drive to make
+
+        target = self.root / "week1" / "Lecture.pdf"
+        again = self.plan([{"type": "File", "content_id": 7, "title": "Lecture"}])
+        again.remote_files = {"week1/Lecture.pdf": (3, sha256_file(target))}
+        target.unlink()
+        with patch.object(p, "_download_canvas_file", side_effect=download) as transfer:
+            self.assertEqual(p.download_files(again, self.client).skipped, 1)
+        transfer.assert_not_called()
+        self.assertTrue(again.has(target))
 
     def test_changed_files_copy_survives_failed_week_download(self):
         info = {"id": 7, "display_name": "raw.pdf", "size": 3, "updated_at": "second"}
@@ -932,6 +965,13 @@ class TlsContextTests(unittest.TestCase):
         self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
         self.assertTrue(context.check_hostname)
         self.assertFalse(context.verify_flags & getattr(ssl, "VERIFY_X509_STRICT", 0))
+
+
+def setUpModule():
+    # A Google Drive choice saved on the developer's machine must not reach these tests.
+    patcher = unittest.mock.patch("ntu_cool_materials.drive_sync.saved_storage", return_value="local")
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
 
 
 if __name__ == "__main__":

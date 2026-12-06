@@ -120,7 +120,19 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_download_course(base_url, args)
         if args.command == "pick":
             return _cmd_pick(base_url, args)
+        if args.command == "storage":
+            return _cmd_storage(args)
         if args.command in {"gemini-notebook", "notebooklm"}:
+            if _storage(args) == "drive" and not args.course_dir:
+                try:
+                    folder = _drive_course(args.course_id)
+                except Exception as exc:
+                    return _drive_failed(exc)
+                if folder is None:
+                    return 0
+                # A course picked from the menu gets the same guided import as the local picker.
+                guided = not (args.course_id or args.dry_run or args.verify_only)
+                return _cmd_gemini_notebook(folder, args, guided=guided)
             if args.course_id:
                 from .gemini_notebook_flow import resolve_course_folder
                 try:
@@ -245,7 +257,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Interactive: list your active courses, you pick one, it downloads everything.",
     )
     pick.add_argument("--out", default=None,
-                      help="Output directory. Default: ~/Documents/ntu-cool-gcm_material "
+                      help="Output directory. Default: ~/Documents/gcm_material "
                            "(uses an existing local materials folder only if the Documents materials folder is absent).")
     pick.add_argument("--headers-file", default=default_headers)
     pick.add_argument("--refresh-session", action="store_true",
@@ -276,7 +288,7 @@ def _build_parser() -> argparse.ArgumentParser:
     course.add_argument("--course-id", required=True, help="Canvas course id (e.g. 60804).")
     course.add_argument("--headless", action="store_true", help="Never open a visible browser window; fail instead of asking to log in when the saved login has expired.")
     course.add_argument("--out", default=None,
-                        help="Output directory. Default: ~/Documents/ntu-cool-gcm_material "
+                        help="Output directory. Default: ~/Documents/gcm_material "
                              "(uses an existing local materials folder only if the Documents materials folder is absent).")
     course.add_argument(
         "--headers-file",
@@ -335,6 +347,15 @@ def _build_parser() -> argparse.ArgumentParser:
                             help="List skipped Gemini Notebook files by reason (default: show only the count).")
         target.add_argument("--gemini-notebook-max-sources", "--notebooklm-max-sources", dest="gemini_notebook_max_sources", type=int,
                             help="Override the detected sources-per-notebook limit (fallback: 50).")
+
+    for target in (pick, course, notebook):
+        target.add_argument("--storage", choices=["local", "drive", "both"], default=None,
+                            help="Where materials live for this run: this computer, Google Drive "
+                                 "(My Drive/gcm_material), or both. Default: the saved choice, else local.")
+
+    storage = subparsers.add_parser("storage", help="Show or change where materials are kept by default.")
+    storage.add_argument("choice", nargs="?", choices=["local", "drive", "both"])
+    storage.add_argument("--out", default=None, help="Local materials folder to offer for upload when switching.")
 
     for target in (course, notebook):
         target.add_argument("--lang", choices=["zh", "en"], default="zh",
@@ -570,7 +591,7 @@ def _windows_documents_folder() -> Path | None:
 
 
 def _default_documents_root() -> Path:
-    """Where to put the materials folder by default (parent of ntu-cool-gcm_material).
+    """Where to put the materials folder by default (parent of gcm_material).
 
     Windows: SHGetKnownFolderPath if available (handles OneDrive + locale),
              else ~/Documents.
@@ -583,14 +604,15 @@ def _default_documents_root() -> Path:
 
 
 def _resolve_output_dir(arg_value: str | None) -> Path:
-    """Use --out when supplied. Otherwise reuse the local library only if the Documents target is absent."""
+    """Use --out when supplied. Otherwise the first existing library, Documents first; new ones go in Documents."""
     if arg_value:
         return Path(arg_value).expanduser()
-    documents = _default_documents_root() / "ntu-cool-gcm_material"
-    local = Path("ntu-cool-gcm_material")
-    if not documents.exists() and local.is_dir():
-        return local
-    return documents
+    documents = _default_documents_root()
+    # Libraries made before the rename to gcm_material keep working where they are.
+    for library in (documents / "gcm_material", documents / "ntu-cool-gcm_material", Path("ntu-cool-gcm_material")):
+        if library.is_dir():
+            return library
+    return documents / "gcm_material"
 
 
 def _close_completed_login(browser: BrowserSession | None) -> None:
@@ -630,6 +652,11 @@ def _cmd_pick(base_url: str, args: argparse.Namespace) -> int:
     if not ensure_ready(headers_path=headers_path, youtube_cookies_path=youtube_cookies,
                         state_path=_secrets_dir() / "setup_state.json"):
         return 1
+
+    if args.storage is None and console.stdin_is_interactive():
+        from .drive_sync import saved_storage
+        if saved_storage() is None:
+            _set_storage(_ask_storage(), args.out)
 
     _update_thread.join(timeout=2.0)
     _newer = _update_result.get("latest")
@@ -811,7 +838,7 @@ def _cmd_pick(base_url: str, args: argparse.Namespace) -> int:
             client = CanvasSessionClient(base_url=base_url, headers=read_headers_file(headers_path, base_url=base_url))
             plan = download_course(
                 course_id=course_id,
-                output_dir=_resolve_output_dir(args.out),
+                output_dir=_download_root(args), prepare=_download_prepare(args),
                 base_url=base_url,
                 headers_path=headers_path,
                 refresh_session=False,
@@ -829,6 +856,7 @@ def _cmd_pick(base_url: str, args: argparse.Namespace) -> int:
             )
             successful = getattr(plan, "stats", None) is None or plan.stats.successful
             course_dirs[course_id] = plan.course_dir
+            successful = not _finish_drive(plan.course_dir, getattr(plan, "retired", []), args) and successful
             # A few failed items (e.g. one unavailable YouTube video) must not
             # hide the Gemini Notebook offer: the rest of the materials are on disk.
             if offer_gemini_notebook:
@@ -1147,7 +1175,7 @@ def _cmd_download_course(base_url: str, args: argparse.Namespace) -> int:
     try:
         plan = download_course(
             course_id=args.course_id,
-            output_dir=_resolve_output_dir(args.out),
+            output_dir=_download_root(args), prepare=_download_prepare(args),
             base_url=base_url,
             headless=getattr(args, "headless", False),
             headers_path=headers_path,
@@ -1163,6 +1191,7 @@ def _cmd_download_course(base_url: str, args: argparse.Namespace) -> int:
             verify_files=args.verify_files, workers=args.workers,
         )
         result = 0 if getattr(plan, "stats", None) is None or plan.stats.successful else 1
+        result = max(result, _finish_drive(plan.course_dir, getattr(plan, "retired", []), args))
         # Like `pick`, one failed item (e.g. a private YouTube video) must not
         # block importing everything else that did download.
         if getattr(args, "gemini_notebook", False):
@@ -1173,23 +1202,204 @@ def _cmd_download_course(base_url: str, args: argparse.Namespace) -> int:
         return 1
 
 
-def _cmd_gemini_notebook(course_dir: Path | None, args: argparse.Namespace, *, guided: bool = False) -> int:
+def _drive_failed(exc: Exception, course_dir: Path | None = None) -> int:
+    from .drive_sync import DriveError
+    # Library errors can echo OAuth URLs or tokens, so only our own messages are shown in full.
+    detail = str(exc) if isinstance(exc, DriveError) else t(
+        f"連線或權限錯誤（{type(exc).__name__}）", f"connection or permission error ({type(exc).__name__})")
+    print(t(f"Google 雲端硬碟同步未完成：{detail}", f"Google Drive sync incomplete: {detail}"))
+    if course_dir is not None:
+        print(t(f"教材仍保留在本機：{course_dir}", f"The materials are still on disk: {course_dir}"))
+    return 1
+
+
+_drive_courses: dict[Path, Any] = {}
+
+
+def _storage(args: argparse.Namespace) -> str:
+    from .drive_sync import saved_storage
+    return getattr(args, "storage", None) or saved_storage() or "local"
+
+
+def _download_root(args: argparse.Namespace) -> Path:
+    if _storage(args) == "drive":
+        from .drive_sync import staging_root
+        return staging_root()
+    return _resolve_output_dir(args.out)
+
+
+def _drive_course_for(course_dir: Path):
+    from .drive_sync import DriveCourse, connect
+    if course_dir not in _drive_courses:
+        _drive_courses[course_dir] = DriveCourse.open(connect(), course_dir.name)
+    return _drive_courses[course_dir]
+
+
+def _prepare_cloud_course(course_dir: Path) -> dict[str, tuple[int, str | None]]:
+    """Cloud-only download: bring down the download record and announcements; the rest stays in Drive."""
+    from .drive_sync import DriveError
     try:
-        from .gemini_notebook_flow import guided_import, select_course_folder
-        from .gemini_notebook_api import run_api_import
-        if course_dir is None:
+        return _pull_bookkeeping(course_dir)
+    except DriveError:
+        raise
+    except Exception as exc:
+        # The download stages only report RuntimeError cleanly; library errors may carry request URLs.
+        raise DriveError(t(f"無法讀取 Google 雲端硬碟（{type(exc).__name__}）",
+                           f"Couldn't read Google Drive ({type(exc).__name__})")) from None
+
+
+def _bookkeeping(relative: str, _item) -> bool:
+    """Download and import records plus announcements: all that planning needs; Drive checksums cover the rest."""
+    if relative.startswith("announcements/"):
+        return relative.count("/") == 1 and not relative.endswith("/")
+    return relative == "announcements/" or ("/" not in relative and relative.startswith("."))
+
+
+def _pull_bookkeeping(course_dir: Path) -> dict[str, tuple[int, str | None]]:
+    course = _drive_course_for(course_dir)
+    print(t("正在從 Google 雲端硬碟讀取下載紀錄…", "Reading the download record from Google Drive…"), flush=True)
+    course.pull(course_dir, include=_bookkeeping)
+    return course.remote_files()
+
+
+def _download_prepare(args: argparse.Namespace):
+    return _prepare_cloud_course if _storage(args) == "drive" else None
+
+
+def _finish_drive(course_dir: Path, retired: list[tuple[Path, Path]], args: argparse.Namespace) -> int:
+    """Mirror moves, upload new and changed files; 1 on failure. Cloud-only staging is removed at exit."""
+    storage = _storage(args)
+    if storage == "local" or getattr(args, "dry_run", False):
+        return 0
+    from .drive_sync import mark_uploaded
+    print(t("正在同步到 Google 雲端硬碟…", "Syncing to Google Drive…"), flush=True)
+    try:
+        course = _drive_course_for(course_dir)
+        root = course_dir.resolve()
+        course.move([(old.resolve().relative_to(root).as_posix(), new.resolve().relative_to(root).as_posix())
+                     for old, new in retired])
+        sent = course.push(course_dir)
+    except Exception as exc:
+        mark_uploaded(course_dir, False)
+        return _drive_failed(exc, course_dir)
+    mark_uploaded(course_dir, storage == "drive")
+    print(t(f"Google 雲端硬碟：上傳 {sent} 個檔案。", f"Google Drive: {sent} file(s) uploaded."))
+    return 0
+
+
+def _ask_storage() -> str:
+    print(t("\n教材要存在哪裡？\n1) 這台電腦\n2) Google 雲端硬碟（本機只暫存）\n3) 兩邊都存",
+            "\nWhere should materials be kept?\n1) This computer\n2) Google Drive (only staged locally)\n3) Both"))
+    answer = console.choose(t("選擇 [1/2/3，預設 1]：", "Choose [1/2/3, default 1]: "), {"1", "2", "3"}, "1")
+    return {"2": "drive", "3": "both"}.get(answer, "local")
+
+
+def _set_storage(choice: str, out: str | None) -> int:
+    """Save the default storage; when moving to Drive, offer to upload the local library (kept on disk)."""
+    from .drive_sync import connect, drive_available, install_hint, push_course, save_storage
+    if choice != "local" and not drive_available():
+        print(t("要使用 Google 雲端硬碟，請先安裝：\n", "To use Google Drive, install first:\n") + install_hint())
+        return 1
+    save_storage(choice)
+    print(t(f"已設定預設存放位置：{choice}", f"Default storage set to: {choice}"))
+    library = _resolve_output_dir(out)
+    courses = sorted(p for p in library.iterdir() if p.is_dir() and not p.name.startswith(".")) if (
+        choice != "local" and library.is_dir()) else []
+    if not courses or not console.stdin_is_interactive() or console.choose(t(
+            f"要把本機現有的 {len(courses)} 門課上傳到 Google 雲端硬碟嗎？本機檔案會保留。[Y/n]：",
+            f"Upload the {len(courses)} course(s) already on this computer to Google Drive? Local files stay. [Y/n]: "),
+            {"y", "n"}, "y") != "y":
+        return 0
+    for course_dir in courses:
+        print(t(f"上傳 {course_dir.name}…", f"Uploading {course_dir.name}…"), flush=True)
+        try:
+            push_course(connect(), course_dir)
+        except Exception as exc:
+            return _drive_failed(exc, course_dir)
+    return 0
+
+
+def _cmd_storage(args: argparse.Namespace) -> int:
+    if args.choice:
+        return _set_storage(args.choice, args.out)
+    from .drive_sync import saved_storage
+    print(saved_storage() or t("local（尚未設定）", "local (not set yet)"))
+    return 0
+
+
+def _drive_course(course_id: str | None) -> Path | None:
+    """Pick a Drive course and bring down its records; None when the user cancels the menu.
+
+    Materials stay in Drive: PDFs are added by link, other files are fetched only when uploaded.
+    """
+    from .drive_sync import DriveCourse, DriveError, connect, course_folders, staging_root
+    drive = connect()
+    folders = course_folders(drive)
+    if course_id:
+        names = [name for name in folders if name.endswith(f"({course_id})")]
+        if len(names) != 1:
+            raise DriveError(t(f"Google 雲端硬碟裡課程 {course_id} 有 {len(names)} 個資料夾。",
+                               f"Found {len(names)} Google Drive folders for course {course_id}."))
+        name = names[0]
+    else:
+        if not console.stdin_is_interactive():
+            raise DriveError(t("非互動模式請提供 --course-id。", "Pass --course-id when not running interactively."))
+        names = sorted(folders)
+        print(t("\n選擇 Google 雲端硬碟上的課程：", "\nPick a course in Google Drive:"))
+        for index, folder_name in enumerate(names, 1):
+            print(f"{index}) {folder_name}")
+        print(t("q) 返回", "q) Back"))
+        answer = console.choose(t("選擇：", "Choice: "), {str(i) for i in range(1, len(names) + 1)}, "q")
+        if answer == "q":
+            return None
+        name = names[int(answer) - 1]
+
+    course_dir = (staging_root() / name).resolve()
+    _drive_courses[course_dir] = DriveCourse(drive, folders[name])
+    print(t(f"正在從 Google 雲端硬碟取得 {name}…", f"Fetching {name} from Google Drive…"), flush=True)
+    _drive_courses[course_dir].pull(course_dir, include=_bookkeeping)
+    return course_dir
+
+
+def _cmd_gemini_notebook(course_dir: Path | None, args: argparse.Namespace, *, guided: bool = False) -> int:
+    if course_dir is None:
+        from .gemini_notebook_flow import select_course_folder
+        from .gemini_notebook_models import GeminiNotebookError
+        try:
             course_dir = select_course_folder(_resolve_output_dir(args.out))
-            if course_dir is None:
-                return 0
-            # Explicit preview/check modes are respected after folder selection.
-            guided = not (getattr(args, "dry_run", False) or getattr(args, "verify_only", False))
+        except GeminiNotebookError as exc:
+            print(t(f"Gemini Notebook 匯入未完成：{exc}", f"Gemini Notebook import incomplete: {exc}"))
+            return 1
+        if course_dir is None:
+            return 0
+        # Explicit preview/check modes are respected after folder selection.
+        guided = not (getattr(args, "dry_run", False) or getattr(args, "verify_only", False))
+    drive = None
+    if _storage(args) != "local":
+        from .drive_sync import mark_uploaded
+        mark_uploaded(course_dir, False)  # the import record is about to change; keep it until it is in Drive
+        try:
+            drive = _drive_course_for(course_dir)
+            if _storage(args) == "both" and not getattr(args, "dry_run", False):
+                drive.push(course_dir)  # so PDFs can be linked from bytes Drive already holds
+        except Exception as exc:
+            return _drive_failed(exc, course_dir)
+    result = _run_gemini_notebook(course_dir, args, guided=guided, drive=drive)
+    # The import record lives in the course folder; Drive needs it to avoid re-uploads elsewhere.
+    return max(result, _finish_drive(course_dir, [], args))
+
+
+def _run_gemini_notebook(course_dir: Path, args: argparse.Namespace, *, guided: bool = False, drive=None) -> int:
+    try:
+        from .gemini_notebook_flow import guided_import
+        from .gemini_notebook_api import run_api_import
         storage = Path(args.gemini_notebook_storage) if getattr(args, "gemini_notebook_storage", None) else None
         if guided or getattr(args, "guide", False):
             return guided_import(
                 course_dir, notebook_url=args.gemini_notebook_url,
                 include_media=args.gemini_notebook_include_media,
                 max_sources=args.gemini_notebook_max_sources, storage_path=storage,
-                show_skipped=args.show_skipped,
+                show_skipped=args.show_skipped, drive=drive,
             )
         is_interactive = (
             console.stdin_is_interactive()
@@ -1203,7 +1413,8 @@ def _cmd_gemini_notebook(course_dir: Path | None, args: argparse.Namespace, *, g
                        max_sources=args.gemini_notebook_max_sources,
                        dry_run=getattr(args, "dry_run", False),
                        verify_only=getattr(args, "verify_only", False),
-                       storage_path=storage, interactive=is_interactive, show_skipped=args.show_skipped)
+                       storage_path=storage, interactive=is_interactive, show_skipped=args.show_skipped,
+                       drive=drive)
         return 0
     except (RuntimeError, OSError, ValueError) as exc:
         # Only our own errors are safe to show; library errors may carry login URLs.

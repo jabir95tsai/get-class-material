@@ -19,7 +19,7 @@ from .gemini_notebook_plan import (
     MEDIA_TYPES as MEDIA_TYPES,
     build_import_plan as build_import_plan,
     is_silent,
-    materialize_part,
+    materialize,
     save_part_digests,
 )
 from .spinner import spinner
@@ -40,6 +40,10 @@ def _superseded_sources(record: dict, source: Source) -> dict[str, str]:
     }
 
 
+def _by_link(plan: ImportPlan, source: Source) -> bool:
+    return plan.drive_links and source.drive_id is not None and source.path.suffix.lower() == ".pdf"
+
+
 def reconcile_legacy_sources(plan, record, ready, adapter):
     """Bind completed legacy entries only to an unclaimed, byte-identical original."""
     by_title = {}
@@ -55,11 +59,43 @@ def reconcile_legacy_sources(plan, record, ready, adapter):
         if len(candidates) != 1 or candidates[0] in claimed:
             continue
         source_id = candidates[0]
+        if source.placeholder and source.digest.count(":") != 2:
+            source = materialize(plan, source) or source  # the check reads the original bytes
         if adapter.matches_original(source_id, source):
             entry["source_id"] = source_id
             claimed.add(source_id)
             repaired += 1
     return repaired
+
+
+def _add_by_link(plan: ImportPlan, source: Source, adapter: NotebookAdapter, record: dict, save) -> str:
+    """Add a PDF from Drive by link: "added", "failed" (nothing created; upload instead) or "unclear"."""
+    entry = {"title": source.title, "status": "pending", "drive_id": source.drive_id}
+    record[source.digest] = entry
+    save()
+
+    def remember_source_id(source_id: str) -> None:
+        entry["source_id"] = source_id
+        save()
+
+    try:
+        with spinner(t(f"  從雲端硬碟加入 {source.relative_path}", f"  Adding from Drive {source.relative_path}")):
+            adapter.add_drive(source.drive_id or "", source.title, on_created=remember_source_id)
+    except Exception:
+        # A failed call may still have created the source; never risk a duplicate upload.
+        local = materialize(plan, source) if source.placeholder else source
+        exists = entry.get("source_id") is not None or local is None or adapter.check_pending(
+            local, source.title, None)[0]
+        if exists:
+            print(t(f"  ⚠ 略過 {source.relative_path}：雲端硬碟連結結果不明，已保留 pending 紀錄。",
+                    f"  ⚠ Skipped {source.relative_path}: the Drive link result is unclear. Kept the pending record."))
+            return "unclear"
+        del record[source.digest]
+        save()
+        return "failed"
+    entry["status"] = "complete"
+    save()
+    return "added"
 
 
 def import_plan(plan: ImportPlan, adapter: NotebookAdapter, *, notebook_url: str | None = None,
@@ -113,6 +149,25 @@ def import_plan(plan: ImportPlan, adapter: NotebookAdapter, *, notebook_url: str
             source_id = previous.get("source_id")
             if previous.get("status") == "silent":
                 continue
+            if not previous and _by_link(plan, source):
+                # The same Drive file was linked before with older bytes: refresh it instead of adding a copy.
+                linked = next(((digest, entry) for digest, entry in record.items()
+                               if entry.get("drive_id") == source.drive_id and entry.get("status") == "complete"
+                               and entry.get("source_id") in ready), None)
+                if linked:
+                    try:
+                        with spinner(t(f"  更新中 {source.relative_path}", f"  Refreshing {source.relative_path}")):
+                            adapter.refresh(linked[1]["source_id"])
+                    except Exception:
+                        print(t(f"  ⚠ 略過 {source.relative_path}：雲端硬碟來源更新未確認完成。",
+                                f"  ⚠ Skipped {source.relative_path}: the Drive source refresh wasn't confirmed."))
+                        result.skipped += 1
+                        continue
+                    record[source.digest] = record.pop(linked[0])
+                    save_state(path, state)
+                    result.uploaded += 1
+                    print(f"  ↻ {source.relative_path}")
+                    continue
             # Placeholders are parts that already uploaded, so they were not silent.
             if previous.get("status") != "complete" and not source.placeholder and is_silent(source.path):
                 record[source.digest] = {"title": source.title, "status": "silent"}
@@ -120,6 +175,8 @@ def import_plan(plan: ImportPlan, adapter: NotebookAdapter, *, notebook_url: str
                         f"  ⚠ Skipped {source.relative_path}: no audible sound; Gemini Notebook can't process it."))
                 continue
             if previous.get("status") == "pending" and not upload_title_matches(previous["title"], ready.get(source_id)):
+                if source.placeholder and source.digest.count(":") != 2:
+                    source = materialize(plan, source) or source  # the check may compare the original bytes
                 exists, recovered_id = adapter.check_pending(source, previous["title"], source_id)
                 already_claimed = any(digest != source.digest and entry.get("source_id") == recovered_id
                                       for digest, entry in record.items()) if recovered_id else False
@@ -154,13 +211,18 @@ def import_plan(plan: ImportPlan, adapter: NotebookAdapter, *, notebook_url: str
             used_titles.add(title)
             pending.append(replace(source, title=title))
         save_state(path, state)
-        for source in [s for s in pending if s.placeholder]:
+        for source in [s for s in pending if s.placeholder and not _by_link(plan, s)]:
             pending.remove(source)
-            real = materialize_part(plan, source)
+            real = materialize(plan, source)
             if real is None:
-                print(t(f"  ⚠ 略過 {source.relative_path}：重新分割後與先前上傳的分段不同。",
-                        f"  ⚠ Skipped {source.relative_path}: re-splitting didn't reproduce the earlier part."))
+                print(t(f"  ⚠ 略過 {source.relative_path}：重新分割或下載後與先前的內容不同。",
+                        f"  ⚠ Skipped {source.relative_path}: re-splitting or downloading didn't reproduce the earlier content."))
                 result.skipped += 1
+            elif source.digest.count(":") != 2 and is_silent(real.path):
+                # Cloud-only media is checked for sound once it is here.
+                record[source.digest] = {"title": source.title, "status": "silent"}
+                print(t(f"  ⚠ 略過 {source.relative_path}：整段沒有聲音，Gemini Notebook 無法處理。",
+                        f"  ⚠ Skipped {source.relative_path}: no audible sound; Gemini Notebook can't process it."))
             else:
                 pending.append(real)
         for source in confirmed:
@@ -179,6 +241,26 @@ def import_plan(plan: ImportPlan, adapter: NotebookAdapter, *, notebook_url: str
             projected_count += 1 - len(retiring)
             remaining_ready_ids.difference_update(retiring)
         for source in pending:
+            if _by_link(plan, source):
+                linked = _add_by_link(plan, source, adapter, record, lambda: save_state(path, state))
+                if linked == "added":
+                    result.uploaded += 1
+                    print(f"  ✓ {source.relative_path}")
+                    continue
+                # Any link problem (e.g. Drive and Gemini Notebook use different accounts) stops linking.
+                plan.drive_links = False
+                if linked == "unclear":
+                    result.skipped += 1
+                    continue
+                print(t("  雲端硬碟連結無法加入，改為上傳檔案。", "  Drive links can't be added; uploading files instead."))
+            if source.placeholder:
+                real = materialize(plan, source)
+                if real is None:
+                    print(t(f"  ⚠ 略過 {source.relative_path}：從雲端硬碟下載的內容與規劃時不同。",
+                            f"  ⚠ Skipped {source.relative_path}: the file downloaded from Drive differs from the plan."))
+                    result.skipped += 1
+                    continue
+                source = real
             # Verify the staged copy against the planned digest before recording the upload.
             with tempfile.TemporaryDirectory(prefix=".notebooklm-upload-", dir=plan.root) as tmp:
                 staged_name = source.title if Path(source.title).suffix else f"{source.title}{source.path.suffix}"

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import shutil
@@ -8,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -468,6 +470,112 @@ class GeminiNotebookTests(unittest.TestCase):
                 cli.main(["pick", "--gemini-notebook-url", URL, "--no-notebooklm"])
             with self.assertRaises(SystemExit):
                 cli.main(["pick", "--notebooklm", "--no-gemini-notebook"])
+
+
+class DriveAdapter(FakeAdapter):
+    def __init__(self):
+        super().__init__()
+        self.linked = []
+        self.refreshed = []
+        self.link_fails = False
+
+    def add_drive(self, file_id, title, *, on_created):
+        if self.link_fails:
+            raise RuntimeError("the Gemini account can't read this Drive file")
+        self.linked.append(file_id)
+        on_created(f"drive-{file_id}")
+        self.ready[f"drive-{file_id}"] = title
+
+    def refresh(self, source_id):
+        self.refreshed.append(source_id)
+
+    def check_pending(self, source, title, source_id):
+        return any(t == title for t in self.ready.values()), None
+
+
+class DriveImportTests(unittest.TestCase):
+    """The course is in Google Drive; only notes.md was brought down to plan with."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.output = contextlib.redirect_stdout(io.StringIO())
+        self.output.__enter__()
+        self.addCleanup(self.output.__exit__, None, None, None)
+        (self.root / "week1").mkdir()
+        (self.root / "week1" / "notes.md").write_bytes(b"notes")
+        self.cloud = {"week1/notes.md": b"notes", "week1/slides.pdf": b"pdf v1", "week1/talk.mp4": b"video"}
+        self.fetched = []
+        silent = patch("ntu_cool_materials.gemini_notebook.is_silent", return_value=False)
+        silent.start()
+        self.addCleanup(silent.stop)
+
+    def remote(self):
+        return {relative: {"id": f"d-{Path(relative).stem}", "size": str(len(data)),
+                           "sha256Checksum": hashlib.sha256(data).hexdigest()}
+                for relative, data in self.cloud.items()}
+
+    def fetch(self, relative):
+        self.fetched.append(relative)
+        (self.root / relative).write_bytes(self.cloud[relative])
+
+    def plan(self):
+        return build_import_plan(self.root, remote=self.remote(), fetch=self.fetch)
+
+    def test_pdf_is_linked_and_cloud_video_is_downloaded_only_to_upload(self):
+        plan = self.plan()
+        self.assertEqual(self.fetched, [])
+        adapter = DriveAdapter()
+        self.assertEqual(import_plan(plan, adapter).uploaded, 3)
+        self.assertEqual(adapter.linked, ["d-slides"])
+        self.assertEqual(sorted(title for title, _ in adapter.calls), ["week1 - notes.md", "week1 - talk.mp4"])
+        self.assertEqual(self.fetched, ["week1/talk.mp4"])
+        record = json.loads((self.root / STATE_NAME).read_text(encoding="utf-8"))["notebooks"][URL]["sources"]
+        pdf = record[hashlib.sha256(b"pdf v1").hexdigest()]
+        self.assertEqual((pdf["drive_id"], pdf["status"]), ("d-slides", "complete"))
+        # Nothing new: no download, no upload, no link.
+        self.fetched.clear()
+        self.assertEqual(import_plan(self.plan(), adapter).unchanged, 3)
+        self.assertEqual((self.fetched, len(adapter.calls), adapter.linked), ([], 2, ["d-slides"]))
+
+    def test_changed_pdf_refreshes_the_linked_source_instead_of_adding_one(self):
+        adapter = DriveAdapter()
+        import_plan(self.plan(), adapter)
+        self.cloud["week1/slides.pdf"] = b"pdf v2"  # the same Drive file, overwritten in place
+        result = import_plan(self.plan(), adapter)
+        self.assertEqual((result.uploaded, adapter.refreshed, adapter.linked), (1, ["drive-d-slides"], ["d-slides"]))
+        record = json.loads((self.root / STATE_NAME).read_text(encoding="utf-8"))["notebooks"][URL]["sources"]
+        self.assertNotIn(hashlib.sha256(b"pdf v1").hexdigest(), record)
+        self.assertEqual(record[hashlib.sha256(b"pdf v2").hexdigest()]["source_id"], "drive-d-slides")
+
+    def test_link_failure_uploads_the_pdf_instead(self):
+        adapter = DriveAdapter()
+        adapter.link_fails = True
+        plan = self.plan()
+        self.assertEqual(import_plan(plan, adapter).uploaded, 3)
+        self.assertIn(("week1 - slides.pdf", b"pdf v1"), adapter.calls)
+        self.assertFalse(plan.drive_links)
+
+    def test_different_google_accounts_upload_pdfs_with_a_warning(self):
+        from ntu_cool_materials.gemini_notebook_api import _check_same_account
+        for drive_email, gemini_email, links in (("a@example.com", "A@example.com", True),
+                                                 ("school@example.edu", "me@example.com", False),
+                                                 (None, "me@example.com", True)):
+            plan = self.plan()
+            drive = SimpleNamespace(account_email=lambda e=drive_email: e)
+            adapter = SimpleNamespace(account_email=lambda e=gemini_email: e)
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                _check_same_account(plan, drive, adapter)
+            self.assertEqual(plan.drive_links, links, (drive_email, gemini_email))
+            self.assertEqual("school@example.edu" in out.getvalue(), not links)
+
+
+def setUpModule():
+    # A Google Drive choice saved on the developer's machine must not reach these tests.
+    patcher = unittest.mock.patch("ntu_cool_materials.drive_sync.saved_storage", return_value="local")
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
 
 
 if __name__ == "__main__":

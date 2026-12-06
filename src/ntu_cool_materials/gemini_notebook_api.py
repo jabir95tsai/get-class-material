@@ -140,6 +140,69 @@ def resolve_api_storage(storage_path: Path | None = None) -> Path | None:
     return None  # Let the SDK use its normal saved profile.
 
 
+def _quiet_library_logs():
+    """Library log lines may contain authentication URLs; silence them while connected."""
+    levels = {}
+    for name in ("notebooklm", "httpx", "httpcore"):
+        logger = logging.getLogger(name)
+        levels[name] = logger.level
+        logger.setLevel(logging.CRITICAL)
+    return levels
+
+
+def _restore_library_logs(levels) -> None:
+    for name, level in levels.items():
+        logging.getLogger(name).setLevel(level)
+
+
+def _login_storage() -> Path | None:
+    storage = resolve_api_storage()
+    if storage is None and not any(os.environ.get(name) for name in (
+            "NOTEBOOKLM_HOME", "NOTEBOOKLM_PROFILE", "NOTEBOOKLM_AUTH_JSON")):
+        storage = _api_home() / "profiles" / "default" / "storage_state.json"  # where our login writes
+    return storage
+
+
+def gemini_account_email(storage_path: Path | None = None) -> str | None:
+    """The Google account Gemini Notebook is signed in to; None when unknown."""
+    if not api_available():
+        return None
+
+    async def read() -> str | None:
+        async with api_client_context(storage_path) as client:
+            return await client.get_account_email()
+
+    levels = _quiet_library_logs()
+    try:
+        return asyncio.run(read())
+    except Exception:
+        return None
+    finally:
+        _restore_library_logs(levels)
+
+
+def shared_google_login() -> tuple[Path | None, str | None]:
+    """Gemini Notebook's signed-in browser profile and account, for a one-click Drive consent.
+
+    Signs in to Gemini Notebook first when it is installed but not signed in yet, so one
+    Google sign-in serves both. (None, None) when Gemini Notebook isn't installed.
+    """
+    if not api_available():
+        return None, None
+    from notebooklm.paths import get_browser_profile_dir
+
+    def profile() -> Path:
+        storage = _login_storage()
+        return get_browser_profile_dir(storage_path=storage) if storage else get_browser_profile_dir()
+
+    if not profile().is_dir() and console.stdin_is_interactive():
+        print(t("先登入 Google（Gemini Notebook 和雲端硬碟共用這次登入）。",
+                "Sign in to Google first (Gemini Notebook and Google Drive share this sign-in)."))
+        trigger_interactive_login()
+    found = profile()
+    return (found if found.is_dir() else None), gemini_account_email()
+
+
 def api_client_context(storage_path: Path | None = None):
     try:
         from notebooklm import NotebookLMClient
@@ -226,10 +289,8 @@ class GeminiNotebookAPIAdapter:
         """Return False for SDK connection errors. Propagate cancellation and GeminiNotebookError."""
         self.runner = asyncio.Runner()
         # Library errors may contain authentication URLs; only our own messages escape.
-        for name in ("notebooklm", "httpx", "httpcore"):
-            logger = logging.getLogger(name)
-            self._log_levels.setdefault(name, logger.level)
-            logger.setLevel(logging.CRITICAL)
+        for name, level in _quiet_library_logs().items():
+            self._log_levels.setdefault(name, level)
         try:
             self.context = self.context_factory(self.storage_path)
             self.client = self.runner.run(self.context.__aenter__())
@@ -251,8 +312,7 @@ class GeminiNotebookAPIAdapter:
     def _close(self):
         if self.runner:
             self.runner.close()
-        for name, level in self._log_levels.items():
-            logging.getLogger(name).setLevel(level)
+        _restore_library_logs(self._log_levels)
 
     def __exit__(self, kind, value, traceback):
         try:
@@ -446,6 +506,12 @@ class GeminiNotebookAPIAdapter:
         except (ImportError, OSError, UnicodeError):
             return False
 
+    def account_email(self) -> str | None:
+        try:
+            return self.call(self.client.get_account_email())
+        except GeminiNotebookError:
+            return None
+
     def account_source_limit(self) -> int:
         try:
             limit = self.call(self.client.settings.get_account_limits()).source_limit
@@ -489,10 +555,23 @@ class GeminiNotebookAPIAdapter:
         return True
 
     def upload(self, path: Path, title: str, *, on_created) -> None:
+        self._add(lambda: self.client.sources.add_file(self.notebook_id, path, title=title), title, on_created)
+
+    def add_drive(self, file_id: str, title: str, *, on_created) -> None:
+        self._add(lambda: self.client.sources.add_drive(self.notebook_id, file_id, title, mime_type="application/pdf"),
+                  title, on_created)
+
+    def refresh(self, source_id: str) -> None:
+        if self.read_only:
+            raise GeminiNotebookError(t("唯讀核對不會更新來源。", "A read-only check never refreshes sources."))
+        self.call(self.client.sources.refresh(self.notebook_id, source_id))
+        self.call(self.client.sources.wait_until_ready(self.notebook_id, source_id, timeout=180))
+
+    def _add(self, operation, title: str, on_created) -> None:
         if self.read_only:
             raise GeminiNotebookError(t("唯讀核對不會上傳檔案。", "A read-only check never uploads files."))
         from notebooklm.types import SourceStatus
-        source = self.call(self.client.sources.add_file(self.notebook_id, path, title=title))
+        source = self.call(operation())
         if not source.id:
             raise GeminiNotebookError(t("上傳未回傳來源 ID。", "The upload returned no source ID."))
         on_created(source.id)
@@ -505,12 +584,38 @@ class GeminiNotebookAPIAdapter:
                                         "After uploading, the API couldn't confirm the same source ID, name and ready status."))
 
 
+def _check_same_account(plan: ImportPlan, drive, adapter) -> None:
+    """PDF links need Gemini Notebook to read the Drive file, so both must be one Google account."""
+    drive_email, gemini_email = drive.account_email(), adapter.account_email()
+    if drive_email and gemini_email and drive_email.casefold() != gemini_email.casefold():
+        plan.drive_links = False
+        print(t(f"⚠ Google 雲端硬碟（{drive_email}）和 Gemini Notebook（{gemini_email}）是不同帳號；"
+                "PDF 改為上傳，老師更新後不會在 Gemini Notebook 原地更新。",
+                f"⚠ Google Drive ({drive_email}) and Gemini Notebook ({gemini_email}) use different accounts; "
+                "PDFs are uploaded instead, so teacher updates won't refresh them in place."))
+
+
+def drive_plan_options(course_dir: Path, drive) -> dict:
+    """Plan from a course's Google Drive copy (a DriveCourse): cloud-only files and PDF links."""
+    if drive is None:
+        return {}
+    def fetch(relative: str) -> None:
+        try:
+            drive.fetch(relative, course_dir / relative)
+        except Exception:
+            # Library errors may carry request URLs; stop the import with our own message.
+            raise GeminiNotebookError(t(f"無法從 Google 雲端硬碟下載 {relative}，請重試。",
+                                        f"Couldn't download {relative} from Google Drive; try again.")) from None
+
+    return {"remote": drive.index(), "fetch": fetch}
+
+
 def run_api_import(course_dir: Path, *, notebook_url: str | None = None,
                    include_media: bool = True, max_sources: int | None = None,
                    dry_run: bool = False, storage_path: Path | None = None,
                    interactive: bool = False, verify_only: bool = False,
                    show_skipped: bool = False,
-                   plan: ImportPlan | None = None) -> ImportResult:
+                   plan: ImportPlan | None = None, drive=None) -> ImportResult:
     """Import or inspect course sources, reusing a supplied plan when available.
 
     Dry-run skips Excel conversion and returns before opening the API or writing
@@ -526,7 +631,7 @@ def run_api_import(course_dir: Path, *, notebook_url: str | None = None,
         if not dry_run:
             # Folders downloaded before Excel conversion existed still get their Markdown.
             convert_spreadsheets(course_dir)
-        plan = build_import_plan(course_dir, include_media=include_media)
+        plan = build_import_plan(course_dir, include_media=include_media, **drive_plan_options(course_dir, drive))
     print(t(f"Gemini Notebook API：{len(plan.sources)} 個候選來源。",
             f"Gemini Notebook API: {len(plan.sources)} candidate source(s)."))
     plan.print_skipped(show_details=show_skipped)
@@ -578,6 +683,8 @@ def run_api_import(course_dir: Path, *, notebook_url: str | None = None,
                                             "Some materials lack a verifiable source ID or are not ready remotely; nothing re-sent."))
             result = ImportResult(unchanged=len(plan.sources), notebook_url=url)
         else:
+            if plan.drive_links and drive is not None:
+                _check_same_account(plan, drive, adapter)
             if max_sources is None:
                 max_sources = adapter.account_source_limit()
             result = import_plan(plan, adapter, notebook_url=notebook_url, max_sources=max_sources)

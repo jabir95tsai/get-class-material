@@ -45,12 +45,12 @@ get-class-material
 
 ## 下載結果
 
-教材優先使用「文件（Documents）」下的 `ntu-cool-gcm_material`。只有 Documents 裡還沒有教材庫時，才會沿用目前目錄下既有的同名資料夾。也可以用 `--out` 指定位置。每門課會建立「課程名稱（課程 ID）」資料夾，單元名稱有週次時會依週次整理。
+教材優先使用「文件（Documents）」下的 `gcm_material`。舊版建立的 `ntu-cool-gcm_material` 會照原位置繼續使用：先找 Documents，再找目前目錄。也可以用 `--out` 指定位置。每門課會建立「課程名稱（課程 ID）」資料夾，單元名稱有週次時會依週次整理。
 
 老師把原本只在 COOL「檔案」裡的教材加入週次後，下次下載會按 Canvas 檔案 ID 對應，採用週次內的標題及原始副檔名。版本與內容核對相符時會直接沿用本機檔案。週次檔案就緒後，舊的受管理副本會收在課程的 `.previous-course-files`，Gemini Notebook 掃描時會略過這個備份目錄。
 
 ```text
-ntu-cool-gcm_material/
+gcm_material/
 └── 課程名稱 (57544)/
     ├── course_overview.md        ← 課程索引，從這裡開始
     ├── announcements/
@@ -92,6 +92,31 @@ ntu-cool-gcm_material/
 | 檢查環境 | `ntu-cool-materials doctor` |
 | 查看選項與版本 | `get-class-material --help`、`get-class-material --version` |
 | 更新工具 | Windows 用 `python -m pip install --upgrade get-class-material`，macOS 用 `python3 -m pip install --upgrade get-class-material` |
+
+<details>
+<summary>存到 Google 雲端硬碟</summary>
+
+第一次執行 `get-class-material` 時會問教材要存在哪裡：
+
+| 選項 | 說明 |
+| --- | --- |
+| 這台電腦 | 跟以前一樣，存在本機的教材資料夾 |
+| Google 雲端硬碟 | 存在「我的雲端硬碟/gcm_material」。下載時先暫存在本機，整門課上傳完成後就刪除暫存 |
+| 兩邊都存 | 本機一份，雲端硬碟一份 |
+
+存在雲端硬碟時，換一台電腦也能接著下載和匯入 Gemini Notebook，已經下載或匯入過的檔案不會重做。匯入時 PDF 直接用雲端硬碟連結加入，老師更新 PDF 後會在 Gemini Notebook 原地更新；影片等其他檔案只在需要上傳時才從雲端硬碟抓下來。
+
+| 要做什麼 | 指令 |
+| --- | --- |
+| 查看目前的存放位置 | `ntu-cool-materials storage` |
+| 改成雲端硬碟（會問要不要上傳本機現有的課程） | `ntu-cool-materials storage drive` |
+| 這次改用別的位置 | 加上 `--storage local`、`--storage drive` 或 `--storage both` |
+
+使用雲端硬碟要先安裝：Windows 用 `python -m pip install "get-class-material[drive]"`，macOS 改用 `python3`。雲端硬碟和 Gemini Notebook 共用同一次 Google 登入：第一次使用時登入一次 Google，再按一次「允許」就好，之後都不用再登入。工具只要求 `drive.file` 權限，只看得到自己建立的檔案。兩邊登入的帳號不同時會提醒，PDF 改用上傳。
+
+同步不會刪除任何一邊的檔案，兩邊不同時以修改時間較新的一份為準。請勿同時在兩台電腦處理同一門課。
+
+</details>
 
 <details>
 <summary>其他指令與相容性</summary>

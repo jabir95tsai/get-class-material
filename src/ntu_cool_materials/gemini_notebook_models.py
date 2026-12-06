@@ -28,8 +28,11 @@ class Source:
     digest: str
     title: str
     content_digest: str | None = None
-    # Path is still the unsplit video; split it only if this part must be uploaded again.
+    # Path is not ready: an unsplit video, or a file still only in Google Drive.
+    # It is split or downloaded only if it must be uploaded.
     placeholder: bool = False
+    # The same bytes in Google Drive, so a PDF can be added by link instead of uploaded.
+    drive_id: str | None = None
 
 
 @dataclass
@@ -39,6 +42,10 @@ class ImportPlan:
     skipped: list[tuple[str, str]] = field(default_factory=list)
     _video_parts: Path | None = field(default=None, repr=False)
     _split_videos: dict[str, list[Path]] = field(default_factory=dict, repr=False)
+    # Downloads a course-relative path from Google Drive into the course folder.
+    fetch: Callable[[str], None] | None = field(default=None, repr=False)
+    # Add PDFs that are in Google Drive by link; turned off after the first link failure.
+    drive_links: bool = False
 
     def print_skipped(self, *, show_details: bool = False) -> None:
         if not self.skipped:
@@ -74,6 +81,8 @@ class NotebookAdapter(Protocol):
     def check_pending(self, source: Source, title: str, source_id: str | None) -> tuple[bool, str | None]: ...
     def source_count(self) -> int: ...
     def upload(self, path: Path, title: str, *, on_created: Callable[[str], None]) -> None: ...
+    def add_drive(self, file_id: str, title: str, *, on_created: Callable[[str], None]) -> None: ...
+    def refresh(self, source_id: str) -> None: ...
     def delete_sources(self, source_ids: set[str], *, keep_source_id: str) -> None: ...
     def restore_source_title(self, source_id: str, title: str) -> bool: ...
 

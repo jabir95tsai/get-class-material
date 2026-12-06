@@ -7,7 +7,8 @@ import stat
 import tempfile
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
+from collections.abc import Mapping
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from .core.naming import (
@@ -91,14 +92,50 @@ class StoredFile:
 
 
 class ManifestStore:
-    def __init__(self, db_path: Path) -> None:
+    def __init__(self, db_path: Path, remote: Mapping[str, tuple[int, str | None]] | None = None) -> None:
+        """``remote`` maps a course-relative POSIX path to the (size, sha256) of its cloud copy."""
         self.db_path = db_path
+        self.remote = remote or {}
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._connection = sqlite3.connect(self.db_path)
         self._connection.row_factory = sqlite3.Row
         self._ensure_schema()
+        self._rebase()
         if self.db_path.name.startswith("."):
             hide_file(self.db_path)
+
+    def _rebase(self) -> None:
+        """Rows hold absolute paths; move them along when the folder moved (another computer, a new location)."""
+        root = str(self.db_path.parent.resolve())
+        row = self._connection.execute("SELECT v FROM meta WHERE k = 'root'").fetchone()
+        artifacts = self._connection.execute("SELECT key, path FROM artifacts").fetchall()
+        old = row["v"] if row is not None else _recorded_root(artifacts, Path(root).name)
+        if old is not None and old != root:
+            # The record may come from the other operating system, so parse with that one's rules.
+            pure = PureWindowsPath if "\\" in old else PurePosixPath
+            try:
+                for artifact in artifacts:
+                    try:
+                        relative = pure(artifact["path"]).relative_to(pure(old))
+                    except ValueError:
+                        continue
+                    moved = str(Path(root, *relative.parts))
+                    self._connection.execute("UPDATE artifacts SET path = ?, path_fold = ? WHERE key = ?",
+                                             (moved, moved.casefold(), artifact["key"]))
+            except sqlite3.IntegrityError:
+                # New paths overlapping old ones (a folder moved into itself): keep the rows; files re-download.
+                self._connection.rollback()
+        if row is None or row["v"] != root:
+            self._connection.execute("INSERT INTO meta(k, v) VALUES('root', ?) "
+                                     "ON CONFLICT(k) DO UPDATE SET v = excluded.v", (root,))
+            self._connection.commit()
+
+    def remote_copy(self, path: Path) -> tuple[int, str | None] | None:
+        try:
+            relative = path.resolve().relative_to(self.db_path.parent.resolve()).as_posix()
+        except ValueError:
+            return None
+        return self.remote.get(relative)
 
     def close(self) -> None:
         self._connection.close()
@@ -181,9 +218,13 @@ class ManifestStore:
 
     def artifact_current(self, key: str, path: Path, version: str | None, *, verify_hash=False) -> bool:
         row = self.artifact(key)
-        if row is None or row["size"] is None or not path.is_file():
+        if row is None or row["size"] is None or row["version"] != version:
             return False
-        if row["version"] != version or path.stat().st_size != row["size"]:
+        if not path.is_file():
+            # Cloud-only storage: the recorded bytes count as present when the cloud copy matches them.
+            copy = self.remote_copy(path)
+            return copy is not None and copy[0] == row["size"] and (not verify_hash or copy[1] == row["sha256"])
+        if path.stat().st_size != row["size"]:
             return False
         return not verify_hash or sha256_file(path) == row["sha256"]
 
@@ -245,6 +286,7 @@ class ManifestStore:
         self._connection.commit()
 
     def _ensure_schema(self) -> None:
+        self._connection.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
         self._connection.execute(
             "CREATE TABLE IF NOT EXISTS artifacts (key TEXT PRIMARY KEY, path TEXT NOT NULL, "
             "path_fold TEXT UNIQUE NOT NULL, version TEXT, size INTEGER, sha256 TEXT)"
@@ -269,6 +311,17 @@ class ManifestStore:
             """
         )
         self._connection.commit()
+
+
+def _recorded_root(artifacts: list[sqlite3.Row], course_folder: str) -> str | None:
+    """Records from before the root was saved: the course folder keeps its name, so find it in a stored path."""
+    for artifact in artifacts:
+        old = artifact["path"]
+        pure = PureWindowsPath if "\\" in old else PurePosixPath
+        for parent in pure(old).parents:
+            if parent.name == course_folder:
+                return str(parent)
+    return None
 
 
 def _to_int(value: Any) -> int | None:

@@ -3,6 +3,7 @@ import io
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 from unittest.mock import patch
 
@@ -126,6 +127,13 @@ class PublicFlowTests(unittest.TestCase):
         course.mkdir()
         with patch("ntu_cool_materials.console.stdin_is_interactive", return_value=True), patch("builtins.input", return_value="1"):
             self.assertEqual(select_course_folder(self.root), course)
+
+
+def setUpModule():
+    # A Google Drive choice saved on the developer's machine must not reach these tests.
+    patcher = unittest.mock.patch("ntu_cool_materials.drive_sync.saved_storage", return_value="local")
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,213 @@
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import io
+import os
+import tempfile
+import unittest
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+from ntu_cool_materials import drive_sync
+from ntu_cool_materials.drive_sync import FOLDER, ROOT_NAME, Drive, DriveCourse, course_folders, pull
+
+
+class FakeDrive(Drive):
+    """In-memory Drive: id -> metadata, with bytes kept beside it."""
+
+    def __init__(self, email: str | None = "student@example.com") -> None:
+        self.items: dict[str, dict[str, Any]] = {}
+        self.data: dict[str, bytes] = {}
+        self.email = email
+
+    def account_email(self) -> str | None:
+        return self.email
+
+    def add(self, parent: str, name: str, mime: str, data: bytes | None = None, mtime: float = 0) -> str:
+        file_id = f"id{len(self.items)}"
+        self.items[file_id] = {"id": file_id, "name": name, "mimeType": mime, "parent": parent}
+        if data is not None:
+            self._write(file_id, data, mtime)
+        return file_id
+
+    def _write(self, file_id: str, data: bytes, mtime: float) -> None:
+        self.data[file_id] = data
+        self.items[file_id].update(size=str(len(data)), md5Checksum=hashlib.md5(data).hexdigest(),
+                                   sha256Checksum=hashlib.sha256(data).hexdigest(),
+                                   modifiedTime=datetime.fromtimestamp(int(mtime), UTC).isoformat())
+
+    def children(self, folder_id: str) -> list[dict[str, Any]]:
+        return [{k: v for k, v in item.items() if k != "parent"}
+                for item in self.items.values() if item["parent"] == folder_id]
+
+    def create_folder(self, parent_id: str, name: str) -> str:
+        return self.add(parent_id, name, FOLDER)
+
+    def move(self, file_id: str, old_parent: str, new_parent: str) -> None:
+        assert self.items[file_id]["parent"] == old_parent
+        self.items[file_id]["parent"] = new_parent
+
+    def upload(self, path: Path, parent_id: str, file_id: str | None) -> None:
+        file_id = file_id or self.add(parent_id, path.name, "application/octet-stream")
+        self._write(file_id, path.read_bytes(), path.stat().st_mtime)
+
+    def download(self, file_id: str, target: Path, modified: str) -> None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(self.data[file_id])
+        stamp = datetime.fromisoformat(modified).timestamp()
+        os.utime(target, (stamp, stamp))
+
+
+def quiet():
+    return contextlib.redirect_stdout(io.StringIO())
+
+
+class DriveSyncTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.course = self.root / "a" / "Course (1)"
+        (self.course / "week1").mkdir(parents=True)
+        (self.course / "week1" / "slides.pdf").write_bytes(b"pdf")
+        (self.course / ".notebooklm-import.json").write_text("{}", encoding="utf-8")
+        (self.course / "week1" / "video.mp4.part").write_bytes(b"partial")
+        (self.course / "week1" / "lecture.mp4.part.json").write_text("{}", encoding="utf-8")
+        (self.course / ".notebooklm-import.guard").write_bytes(b"")
+        (self.course / ".notebooklm-import.lock").mkdir()
+        (self.course / ".notebooklm-import.lock.stale-20261124-134918").write_bytes(b"")
+        (self.course / ".media-cache").mkdir()
+        (self.course / ".media-cache" / "cached.mp4").write_bytes(b"cache")
+        self.drive = FakeDrive()
+
+    def test_round_trip_skips_transient_files_and_unchanged_ones(self) -> None:
+        with quiet():
+            course = DriveCourse.open(self.drive, "Course (1)")
+            self.assertEqual(course.push(self.course), 2)
+            self.assertEqual(course.push(self.course), 0)
+            other = self.root / "b" / "Course (1)"
+            DriveCourse(self.drive, course_folders(self.drive)["Course (1)"]).pull(other)
+        self.assertEqual(set(course.index()), {"week1/slides.pdf", ".notebooklm-import.json"})
+        self.assertEqual(course.index()["week1/slides.pdf"]["sha256Checksum"], hashlib.sha256(b"pdf").hexdigest())
+        self.assertEqual((other / "week1" / "slides.pdf").read_bytes(), b"pdf")
+        self.assertFalse((other / "week1" / "video.mp4.part").exists())
+        self.assertFalse((other / ".media-cache").exists())
+
+    def test_pull_filter_leaves_chosen_files_in_drive(self) -> None:
+        with quiet():
+            course = DriveCourse.open(self.drive, "Course (1)")
+            course.push(self.course)
+            other = self.root / "b" / "Course (1)"
+            course.pull(other, include=lambda relative, _item: not relative.endswith(".pdf"))
+        self.assertTrue((other / ".notebooklm-import.json").is_file())
+        self.assertFalse((other / "week1" / "slides.pdf").exists())
+
+    def test_newer_copy_wins_and_same_bytes_are_never_sent(self) -> None:
+        slides = self.course / "week1" / "slides.pdf"
+        with quiet():
+            course = DriveCourse.open(self.drive, "Course (1)")
+            course.push(self.course)
+            # Same bytes with a different clock (a fresh download on another computer).
+            os.utime(slides, (5000, 5000))
+            self.assertEqual(course.push(self.course), 0)
+            # An older local edit must not replace the Drive copy, and pull brings the newer one back.
+            slides.write_bytes(b"old edit")
+            os.utime(slides, (1, 1))
+            self.assertEqual(course.push(self.course), 0)
+            self.assertEqual(course.pull(self.course), 1)
+        self.assertEqual(slides.read_bytes(), b"pdf")
+
+    def test_moves_are_mirrored_into_new_folders(self) -> None:
+        with quiet():
+            course = DriveCourse.open(self.drive, "Course (1)")
+            course.push(self.course)
+        course.move([("week1/slides.pdf", ".previous-course-files/ab12/slides.pdf"), ("missing.pdf", "x/missing.pdf")])
+        self.assertEqual(set(course.index()), {".previous-course-files/ab12/slides.pdf", ".notebooklm-import.json"})
+
+    def test_pull_ignores_names_that_are_not_one_path_component(self) -> None:
+        root = self.drive.create_folder("root", ROOT_NAME)
+        course = self.drive.create_folder(root, "Course (2)")
+        self.drive.add(course, "../escape.txt", "text/plain", b"x")
+        self.drive.add(course, "ok.txt", "text/plain", b"y")
+        target = self.root / "lib" / "Course (2)"
+        with quiet():
+            self.assertEqual(pull(self.drive, course, target), 1)
+        self.assertEqual(sorted(p.name for p in target.parent.parent.rglob("*.txt")), ["ok.txt"])
+        self.assertEqual(set(DriveCourse(self.drive, course).index()), {"ok.txt"})
+
+    def test_saved_storage_and_staging_cleanup_stay_in_the_tool_folder(self) -> None:
+        with mock.patch.object(drive_sync, "_home", return_value=self.root / "home"):
+            self.assertIsNone(drive_sync.saved_storage())
+            drive_sync.save_storage("drive")
+            self.assertEqual(drive_sync.saved_storage(), "drive")
+            staged = drive_sync.staging_root() / "Course (1)"
+            staged.mkdir(parents=True)
+            drive_sync.mark_uploaded(staged, True)
+            drive_sync.mark_uploaded(self.course, True)  # outside staging: never removed
+            drive_sync._remove_uploaded()
+        self.assertFalse(staged.exists())
+        self.assertTrue(self.course.is_dir())
+
+
+class ConsentPageTests(unittest.TestCase):
+    def test_only_google_sign_in_pages_send_the_user_to_the_default_browser(self) -> None:
+        from ntu_cool_materials.drive_consent import needs_sign_in
+        self.assertFalse(needs_sign_in(
+            "https://accounts.google.com/o/oauth2/auth?code_challenge=x&login_hint=a%40b.c"))
+        self.assertFalse(needs_sign_in("https://accounts.google.com/signin/oauth/v2/consentsummary?x=1"))
+        self.assertTrue(needs_sign_in("https://accounts.google.com/v3/signin/identifier?flowName=x"))
+        self.assertTrue(needs_sign_in("https://accounts.google.com/v3/signin/rejected?x=1"))
+        self.assertTrue(needs_sign_in("https://accounts.google.com/v3/signin/challenge/pwd"))
+        self.assertFalse(needs_sign_in("https://example.test/identifier"))
+
+
+class SharedSignInTests(unittest.TestCase):
+    """Drive consent reuses the Gemini Notebook sign-in: its browser profile and its account."""
+
+    def setUp(self) -> None:
+        self.flow = mock.Mock()
+        self.flow.run_local_server.return_value = "credentials"
+        self.output = contextlib.redirect_stdout(io.StringIO())
+        self.output.__enter__()
+        self.addCleanup(self.output.__exit__, None, None, None)
+
+    def sign_in(self, profile, email):
+        with mock.patch("ntu_cool_materials.gemini_notebook_api.shared_google_login", return_value=(profile, email)):
+            return drive_sync._sign_in(self.flow)
+
+    def test_consent_opens_in_the_gemini_profile_for_the_gemini_account(self) -> None:
+        self.assertEqual(self.sign_in(Path("profile"), "student@example.com"), "credentials")
+        options = self.flow.run_local_server.call_args.kwargs
+        self.assertEqual(options["login_hint"], "student@example.com")
+        self.assertIsInstance(drive_sync.webbrowser.get(options["browser"]), drive_sync._ProfileBrowser)
+
+    def test_without_gemini_the_default_browser_is_used(self) -> None:
+        self.sign_in(None, None)
+        options = self.flow.run_local_server.call_args.kwargs
+        self.assertNotIn("browser", options)
+        self.assertNotIn("login_hint", options)
+
+    def test_unfinished_sign_in_hides_the_library_error(self) -> None:
+        self.flow.run_local_server.side_effect = RuntimeError("https://accounts.google.com/o/oauth2/auth?secret")
+        with self.assertRaises(drive_sync.DriveError) as caught:
+            self.sign_in(None, None)
+        self.assertNotIn("accounts.google.com", str(caught.exception))
+
+    def test_profile_browser_falls_back_to_the_default_browser(self) -> None:
+        browser = drive_sync._ProfileBrowser(Path("profile"))
+        helper = mock.Mock()
+        with mock.patch.object(drive_sync.subprocess, "Popen", return_value=helper), \
+             mock.patch.object(drive_sync.webbrowser, "open", return_value=True) as default:
+            helper.wait.return_value = 0
+            self.assertTrue(browser.open("https://example.test/consent"))
+            default.assert_not_called()
+            helper.wait.return_value = 1  # e.g. no Chrome, Edge or Chromium could open the profile
+            self.assertTrue(browser.open("https://example.test/consent"))
+            default.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

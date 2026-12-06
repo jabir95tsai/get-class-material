@@ -5,6 +5,7 @@ import json
 import os
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -650,3 +651,10 @@ class APITests(unittest.TestCase):
             self.assertEqual(run_api_import(self.root, max_sources=2).unchanged, 1)
         self.assertEqual(self.api.uploads, 2)
         self.assertEqual([r.id for r in self.api.rows], ["source-2"])
+
+
+def setUpModule():
+    # A Google Drive choice saved on the developer's machine must not reach these tests.
+    patcher = unittest.mock.patch("ntu_cool_materials.drive_sync.saved_storage", return_value="local")
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)

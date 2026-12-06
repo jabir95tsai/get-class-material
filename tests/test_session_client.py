@@ -4,6 +4,7 @@ import email.message
 import io
 import tempfile
 import unittest
+import unittest.mock
 import urllib.error
 from pathlib import Path
 from unittest import mock
@@ -149,6 +150,13 @@ class SessionClientTests(unittest.TestCase):
             redact_headers({"cookie": "secret", "user-agent": "test"}),
             {"cookie": "<redacted>", "user-agent": "test"},
         )
+
+
+def setUpModule():
+    # A Google Drive choice saved on the developer's machine must not reach these tests.
+    patcher = unittest.mock.patch("ntu_cool_materials.drive_sync.saved_storage", return_value="local")
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
 
 
 if __name__ == "__main__":

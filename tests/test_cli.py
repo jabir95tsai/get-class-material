@@ -6,6 +6,7 @@ import io
 import os
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 from unittest import mock
 
@@ -25,14 +26,16 @@ def _chdir(path: str):
 class OutputDirectoryTests(unittest.TestCase):
     def test_documents_takes_priority_as_soon_as_its_library_exists(self):
         with tempfile.TemporaryDirectory() as tmp, _chdir(tmp):
-            local = Path("ntu-cool-gcm_material")
+            old = Path("ntu-cool-gcm_material")
             documents = Path(tmp) / "Documents"
             with mock.patch.object(cli, "_default_documents_root", return_value=documents):
-                self.assertEqual(cli._resolve_output_dir(None), documents / local)
-                local.mkdir()
-                self.assertEqual(cli._resolve_output_dir(None), local)
-                (documents / local).mkdir(parents=True)
-                self.assertEqual(cli._resolve_output_dir(None), documents / local)
+                self.assertEqual(cli._resolve_output_dir(None), documents / "gcm_material")
+                old.mkdir()
+                self.assertEqual(cli._resolve_output_dir(None), old)
+                (documents / old).mkdir(parents=True)  # library from before the rename
+                self.assertEqual(cli._resolve_output_dir(None), documents / old)
+                (documents / "gcm_material").mkdir()
+                self.assertEqual(cli._resolve_output_dir(None), documents / "gcm_material")
                 self.assertEqual(cli._resolve_output_dir("custom"), Path("custom"))
 
 
@@ -247,6 +250,13 @@ class ForceUtf8StreamsTests(unittest.TestCase):
             mock.patch.object(cli.sys, "stderr", RaisingStream()),
         ):
             cli._force_utf8_streams()  # should not raise
+
+
+def setUpModule():
+    # A Google Drive choice saved on the developer's machine must not reach these tests.
+    patcher = unittest.mock.patch("ntu_cool_materials.drive_sync.saved_storage", return_value="local")
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
 
 
 if __name__ == "__main__":

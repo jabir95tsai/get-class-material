@@ -13,12 +13,13 @@ from .spreadsheet_convert import convert_spreadsheets
 
 def guided_import(course_dir: Path, *, notebook_url: str | None = None,
                   include_media: bool = True, max_sources: int | None = None,
-                  storage_path: Path | None = None, show_skipped: bool = False) -> int:
+                  storage_path: Path | None = None, show_skipped: bool = False, drive=None) -> int:
     if not console.stdin_is_interactive():
         raise GeminiNotebookError(t("互動引導需要終端機。自動化請傳入 --course-dir 與明確參數；預覽可加 --dry-run。",
                                     "The guided import needs a terminal. For automation pass --course-dir and explicit options; add --dry-run to preview."))
     convert_spreadsheets(course_dir)  # so the source count below includes converted workbooks
-    plan = build_import_plan(course_dir, include_media=include_media)
+    from .gemini_notebook_api import drive_plan_options, run_api_import
+    plan = build_import_plan(course_dir, include_media=include_media, **drive_plan_options(course_dir, drive))
     print(t(f"\nGemini Notebook 匯入引導\n課程：{plan.root.name}\n"
             f"可用來源：{len(plan.sources)}",
             f"\nGemini Notebook guided import\nCourse: {plan.root.name}\n"
@@ -26,11 +27,10 @@ def guided_import(course_dir: Path, *, notebook_url: str | None = None,
     if not plan.sources:
         plan.print_skipped(show_details=show_skipped)
         return 0
-    from .gemini_notebook_api import run_api_import
     # Hand over the plan: rebuilding it would hash every file (videos included) twice.
     run_api_import(plan.root, include_media=include_media, max_sources=max_sources,
                    notebook_url=notebook_url, storage_path=storage_path, interactive=True,
-                   show_skipped=show_skipped, plan=plan)
+                   show_skipped=show_skipped, plan=plan, drive=drive)
     return 0
 
 
