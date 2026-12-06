@@ -112,7 +112,7 @@ gcm_material/
 | 改成雲端硬碟（會問要不要上傳本機現有的課程） | `ntu-cool-materials storage drive` |
 | 這次改用別的位置 | 加上 `--storage local`、`--storage drive` 或 `--storage both` |
 
-使用雲端硬碟要先安裝：Windows 用 `python -m pip install "get-class-material[drive]"`，macOS 改用 `python3`。雲端硬碟和 Gemini Notebook 共用同一次 Google 登入：第一次使用時登入一次 Google，再按一次「允許」就好，之後都不用再登入。工具只要求 `drive.file` 權限，只看得到自己建立的檔案。兩邊登入的帳號不同時會提醒，PDF 改用上傳。
+使用雲端硬碟要先安裝：Windows 用 `python -m pip install "get-class-material[drive]"`，macOS 改用 `python3`。雲端硬碟和 Gemini Notebook 共用同一次 Google 登入：第一次使用時登入一次 Google，再按一次「允許」就好，之後都不用再登入。工具只要求 `drive.file` 權限，只看得到自己建立的檔案。詳見[隱私權政策](https://jabir95tsai.github.io/get-class-material/privacy.html)。兩邊登入的帳號不同時會提醒，PDF 改用上傳。
 
 同步不會刪除任何一邊的檔案，兩邊不同時以修改時間較新的一份為準。請勿同時在兩台電腦處理同一門課。
 
