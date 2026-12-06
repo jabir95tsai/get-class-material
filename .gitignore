@@ -19,3 +19,5 @@ gcm_material/
 *.part
 *.segments/
 .notebooklm-*
+# Added at release time from a GitHub secret (see publish.yml).
+src/ntu_cool_materials/google_drive_client.json

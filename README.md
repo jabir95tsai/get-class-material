@@ -139,6 +139,8 @@ gcm_material/
 | 缺少 Chromium、FFmpeg 或 Node.js | 執行 `ntu-cool-materials doctor --fix`。若指令找不到，可改用 `python -m ntu_cool_materials doctor --fix`（macOS 用 `python3`）。 |
 | Windows 出現 WinError 4551 | 若啟動器被封鎖，可試 `python -X utf8 -m ntu_cool_materials pick`。若被封鎖的是 Chromium，可安裝 [Google Chrome](https://www.google.com/chrome/) 作為登入備援。 |
 | Windows 找不到 `winget` | 從 Microsoft Store 安裝 **App Installer**，或手動安裝 [FFmpeg](https://www.gyan.dev/ffmpeg/builds/) 和 [Node.js](https://nodejs.org/)。裝完請重開 PowerShell。 |
+| 雲端硬碟授權時 Google 說「目前無法登入帳戶」 | 工具會自動改在你平常用的瀏覽器打開授權頁，在那裡登入並按「允許」。沒有自動打開時，重新執行同一個指令。 |
+| 雲端硬碟功能顯示「尚未安裝」 | Windows 執行 `python -m pip install --upgrade "get-class-material[drive]"`，macOS 改用 `python3`。 |
 | macOS 出現 `CERTIFICATE_VERIFY_FAILED` | 若使用 python.org 的 Python，在「應用程式 → Python 3.x」執行 `Install Certificates.command`。 |
 
 <details>

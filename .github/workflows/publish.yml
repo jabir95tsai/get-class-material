@@ -47,8 +47,24 @@ jobs:
       - name: Install build tooling
         run: pip install --upgrade build
 
+      # The Google Drive sign-in client ships in the package but is kept out of git.
+      # Desktop-app OAuth secrets are not confidential to Google; this keeps them out of history.
+      - name: Add the Google Drive sign-in client
+        env:
+          GOOGLE_DRIVE_CLIENT_JSON: ${{ secrets.GOOGLE_DRIVE_CLIENT_JSON }}
+        run: |
+          if [ -z "$GOOGLE_DRIVE_CLIENT_JSON" ]; then
+            echo "::error::Repository secret GOOGLE_DRIVE_CLIENT_JSON is not set"
+            exit 1
+          fi
+          printf '%s' "$GOOGLE_DRIVE_CLIENT_JSON" > src/ntu_cool_materials/google_drive_client.json
+          python -c "import json; json.load(open('src/ntu_cool_materials/google_drive_client.json'))['installed']['client_id']"
+
       - name: Build sdist + wheel
         run: python -m build
+
+      - name: Verify the wheel carries the sign-in client
+        run: python -m zipfile -l dist/*.whl | grep -q "ntu_cool_materials/google_drive_client.json"
 
       # --- Publish with automatic retry -------------------------------------
       # Root-cause fix for flaky releases: the upload itself is reliable, but
