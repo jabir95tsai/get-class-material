@@ -17,6 +17,7 @@ from unittest.mock import patch
 from ntu_cool_materials import cli
 from ntu_cool_materials.storage import sha256_file
 from ntu_cool_materials.gemini_notebook_journal import import_lock, save_state
+from ntu_cool_materials.gemini_notebook_plan import PART_CACHE_NAME
 from ntu_cool_materials.gemini_notebook import (
     STATE_NAME, GeminiNotebookError, build_import_plan, import_plan,
     validate_notebook_url,
@@ -124,7 +125,7 @@ class GeminiNotebookTests(unittest.TestCase):
         self.assertIn("--gemini-notebook-no-media", dict(plan.skipped)["week1/video.mp4"])
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg tools required")
-    def test_large_video_uploads_playable_numbered_parts_and_resumes(self):
+    def test_video_uploads_only_its_audio_track_and_resumes(self):
         video = self.root / "lecture.mp4"
         subprocess.run(
             ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24",
@@ -133,30 +134,32 @@ class GeminiNotebookTests(unittest.TestCase):
             check=True, capture_output=True,
         )
         original = video.read_bytes()
-        limit = len(original) // 2
         adapter = FakeAdapter()
-        with patch("ntu_cool_materials.gemini_notebook_plan.MAX_FILE_BYTES", limit):
-            with contextlib.redirect_stdout(io.StringIO()) as progress, \
-                 patch("ntu_cool_materials.gemini_notebook_plan.subprocess.run", wraps=subprocess.run) as run:
+        # Over the limit too: the audio alone fits, so the video is never split.
+        with patch("ntu_cool_materials.gemini_notebook_plan.MAX_FILE_BYTES", len(original) // 2):
+            with contextlib.redirect_stdout(io.StringIO()) as progress:
                 plan = build_import_plan(self.root)
-            self.assertIn("正在分割 lecture.mp4", progress.getvalue())
-            ffmpeg = [call.args[0] for call in run.call_args_list if call.args[0][0] == "ffmpeg"]
-            self.assertIn("copy", ffmpeg[0])
-            self.assertIn("libx264", ffmpeg[-1])
-            self.assertGreaterEqual(len(plan.sources), 3, plan.skipped)
-            for index, source in enumerate(plan.sources, 1):
-                self.assertEqual(source.title, f"lecture - part {index}.mp4")
-                self.assertLessEqual(source.path.stat().st_size, limit)
-                subprocess.run(
-                    ["ffmpeg", "-v", "error", "-xerror", "-i", str(source.path),
-                     "-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"],
-                    check=True, capture_output=True,
-                )
-            with self.assertRaises(GeminiNotebookError):
-                import_plan(plan, adapter, max_sources=len(plan.sources) - 1)
-            self.assertFalse(adapter.calls)
-            self.assertEqual(import_plan(plan, adapter).uploaded, len(plan.sources))
-            self.assertEqual(import_plan(build_import_plan(self.root), adapter).unchanged, len(plan.sources))
+            self.assertIn("正在從 lecture.mp4 抽出聲音", progress.getvalue())
+            self.assertNotIn("正在分割", progress.getvalue())
+            self.assertEqual([s.title for s in plan.sources], ["lecture.m4a"], plan.skipped)
+            streams = subprocess.run(
+                ["ffprobe", "-v", "error", "-show_entries", "stream=codec_name,codec_type",
+                 "-of", "csv=p=0", str(plan.sources[0].path)],
+                check=True, capture_output=True, text=True,
+            ).stdout.split()
+            self.assertEqual(streams, ["aac,audio"])
+            self.assertEqual(import_plan(plan, adapter).uploaded, 1)
+            self.assertEqual(adapter.calls[0][1], plan.sources[0].path.read_bytes())
+            with patch("ntu_cool_materials.gemini_notebook_plan.subprocess.run", wraps=subprocess.run) as run:
+                again = build_import_plan(self.root)
+                self.assertFalse(run.called)
+                self.assertTrue(again.sources[0].placeholder)
+                self.assertEqual(import_plan(again, adapter).unchanged, 1)
+                # The audio vanished remotely: it is extracted again, byte for byte.
+                adapter.ready.clear()
+                self.assertEqual(import_plan(again, adapter).uploaded, 1)
+                self.assertTrue(run.called)
+        self.assertEqual(adapter.calls[-1][1], adapter.calls[0][1])
         self.assertEqual(video.read_bytes(), original)
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg tools required")
@@ -194,7 +197,7 @@ class GeminiNotebookTests(unittest.TestCase):
         plan = build_import_plan(self.root)
         result = import_plan(plan, adapter)
         self.assertEqual((result.uploaded, result.skipped), (1, 0))
-        self.assertEqual([title for title, _ in adapter.calls], ["talk.mp4"])
+        self.assertEqual([title for title, _ in adapter.calls], ["talk.m4a"])
         records = json.loads((self.root / STATE_NAME).read_text(encoding="utf-8"))["notebooks"][URL]["sources"]
         self.assertEqual(sorted(e["status"] for e in records.values()), ["complete", "silent"])
         with patch("ntu_cool_materials.gemini_notebook_plan.subprocess.run") as run:
@@ -203,16 +206,39 @@ class GeminiNotebookTests(unittest.TestCase):
         self.assertEqual(len(adapter.calls), 1)
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg tools required")
+    def test_video_uploaded_whole_by_an_earlier_version_is_kept(self):
+        video = self.root / "lecture.mp4"
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24",
+             "-f", "lavfi", "-i", "sine=frequency=440", "-t", "2", "-c:v", "libx264", "-c:a", "aac", str(video)],
+            check=True, capture_output=True,
+        )
+        adapter = FakeAdapter()
+        with patch("ntu_cool_materials.gemini_notebook_plan._extract_audio", return_value=None):
+            self.assertEqual(import_plan(build_import_plan(self.root), adapter).uploaded, 1)
+        self.assertFalse((self.root / PART_CACHE_NAME).exists())
+        with patch("ntu_cool_materials.gemini_notebook_plan.subprocess.run", wraps=subprocess.run) as run:
+            plan = build_import_plan(self.root)
+        self.assertFalse(run.called)
+        self.assertEqual([s.title for s in plan.sources], ["lecture.mp4"])
+        self.assertEqual(import_plan(plan, adapter).unchanged, 1)
+        self.assertEqual(len(adapter.calls), 1)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg tools required")
     def test_uploaded_split_video_is_not_split_again_until_a_part_is_missing(self):
         video = self.root / "lecture.mp4"
         subprocess.run(
             ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24",
-             "-t", "4", "-c:v", "libx264", "-g", "12", str(video)],
+             "-f", "lavfi", "-i", "sine=frequency=440", "-t", "4", "-c:v", "libx264", "-g", "12",
+             "-c:a", "aac", str(video)],
             check=True, capture_output=True,
         )
         adapter = FakeAdapter()
         with patch("ntu_cool_materials.gemini_notebook_plan.MAX_FILE_BYTES", video.stat().st_size * 2 // 3):
-            first = build_import_plan(self.root)
+            # Split by a version that uploaded video parts; a lost part must still come back as that part.
+            with patch("ntu_cool_materials.gemini_notebook_plan._extract_audio", return_value=None):
+                first = build_import_plan(self.root)
+            self.assertGreaterEqual(len(first.sources), 2, first.skipped)
             self.assertEqual(import_plan(first, adapter).uploaded, len(first.sources))
             with patch("ntu_cool_materials.gemini_notebook_plan.subprocess.run", wraps=subprocess.run) as run:
                 plan = build_import_plan(self.root)
@@ -523,9 +549,9 @@ class DriveImportTests(unittest.TestCase):
     def plan(self):
         return build_import_plan(self.root, remote=self.remote(), fetch=self.fetch)
 
-    def test_pdf_is_linked_and_cloud_video_is_downloaded_only_to_upload(self):
+    def test_pdf_is_linked_and_cloud_video_is_downloaded_only_until_uploaded(self):
         plan = self.plan()
-        self.assertEqual(self.fetched, [])
+        self.assertEqual(self.fetched, ["week1/talk.mp4"])  # its audio is extracted while planning
         adapter = DriveAdapter()
         self.assertEqual(import_plan(plan, adapter).uploaded, 3)
         self.assertEqual(adapter.linked, ["d-slides"])
