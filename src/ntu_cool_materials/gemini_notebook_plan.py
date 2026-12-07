@@ -1,4 +1,4 @@
-"""Build local Gemini Notebook import plans and prepare temporary video parts."""
+"""Build local Gemini Notebook import plans and prepare temporary audio tracks and video parts."""
 from __future__ import annotations
 
 import contextlib
@@ -23,7 +23,7 @@ from .spinner import spinner
 from .storage import atomic_write_text, sha256_file
 
 
-# Original video digest -> each part's digest, so fully uploaded videos aren't split on every run.
+# Original video digest -> each part's digest (one part: its audio track), so uploaded videos aren't redone.
 PART_CACHE_NAME = ".notebooklm-video-parts.json"
 DOCUMENT_TYPES = {".pdf", ".txt", ".md", ".docx", ".pptx", ".epub"}
 MEDIA_TYPES = {".mp3", ".wav", ".m4a", ".mp4", ".aac", ".ogg", ".opus"}
@@ -74,8 +74,35 @@ def _split_video(path: Path, output: Path, size: int) -> list[Path]:
     raise ValueError("Could not produce video parts within the upload limit")
 
 
+def _extract_audio(path: Path, output: Path) -> Path | None:
+    """The video's first audio track as M4A, or None when ffmpeg can't read one."""
+    audio = output / "audio.m4a"
+    try:
+        codec = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_name",
+             "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        if not codec:
+            return None
+        codecs = ["-c:a", "copy"] if codec in ("aac", "mp3") else ["-c:a", "aac", "-b:a", "128k"]
+        # Bitexact output lets a later run reproduce the digest of the audio already uploaded.
+        subprocess.run(
+            ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", str(path), "-map", "0:a:0", "-vn", *codecs,
+             "-map_metadata", "-1", "-fflags", "+bitexact", "-flags:a", "+bitexact", audio.name],
+            cwd=output, check=True, capture_output=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return audio
+
+
 def _split_into_plan(plan: ImportPlan, path: Path, relative: str, digest: str) -> list[Path]:
-    """Split a video into the plan's temporary folder, once per video."""
+    """Prepare a video's uploads in the plan's temporary folder, once per video.
+
+    Gemini Notebook only keeps a video's speech transcript, so its audio track is uploaded instead.
+    Returns [] when the original video itself should be uploaded (no readable audio, under the limit).
+    """
     if digest in plan._split_videos:
         return plan._split_videos[digest]
     if plan._video_parts is None:
@@ -83,9 +110,19 @@ def _split_into_plan(plan: ImportPlan, path: Path, relative: str, digest: str) -
         weakref.finalize(plan, shutil.rmtree, plan._video_parts, ignore_errors=True)
     output = Path(tempfile.mkdtemp(dir=plan._video_parts))
     size = path.stat().st_size
-    with spinner(t(f"  正在分割 {relative}（{size / 1_000_000:.1f} MB）",
-                   f"  Splitting {relative} ({size / 1_000_000:.1f} MB)")):
-        parts = _split_video(path, output, size)
+    with spinner(t(f"  正在從 {relative} 抽出聲音（{size / 1_000_000:.1f} MB）",
+                   f"  Extracting audio from {relative} ({size / 1_000_000:.1f} MB)")):
+        audio = _extract_audio(path, output)
+    if audio is not None and audio.stat().st_size <= MAX_FILE_BYTES:
+        parts = [audio]
+    elif size > MAX_FILE_BYTES:
+        if audio is not None:
+            audio.unlink()
+        with spinner(t(f"  正在分割 {relative}（{size / 1_000_000:.1f} MB）",
+                       f"  Splitting {relative} ({size / 1_000_000:.1f} MB)")):
+            parts = _split_video(path, output, size)
+    else:
+        parts = []
     if sha256_file(path) != digest:
         raise ValueError("Video changed during splitting")
     plan._split_videos[digest] = parts
@@ -133,7 +170,7 @@ def save_part_digests(plan: ImportPlan) -> None:
 
 
 def _original_relative(source: Source) -> str:
-    return source.relative_path.rsplit(" (part ", 1)[0] if source.digest.count(":") == 2 else source.relative_path
+    return source.relative_path.rsplit(" (", 1)[0] if source.digest.count(":") == 2 else source.relative_path
 
 
 def materialize(plan: ImportPlan, source: Source) -> Source | None:
@@ -164,6 +201,14 @@ def materialize_part(plan: ImportPlan, source: Source) -> Source | None:
     return replace(source, path=part, placeholder=False)
 
 
+def _part_upload(path: Path, relative: str, label: str, digest: str, index: int, count: int,
+                 content_digest: str, placeholder: bool = False) -> Source:
+    # A single part is the extracted audio; video splits always have at least two parts.
+    name, title = ("audio", f"{label}.m4a") if count == 1 else (f"part {index}", f"{label} - part {index}.mp4")
+    return Source(path, f"{relative} ({name})", f"{digest}:{index}:{content_digest}", title, content_digest,
+                  placeholder=placeholder)
+
+
 def _walk_order(relative: str) -> tuple[tuple[int, str], ...]:
     """Sort key matching a sorted top-down os.walk: a folder's files come before its subfolders."""
     parts = relative.split("/")
@@ -173,7 +218,7 @@ def _walk_order(relative: str) -> tuple[tuple[int, str], ...]:
 def build_import_plan(course_dir: Path, *, include_media: bool = True,
                       remote: dict[str, dict[str, Any]] | None = None,
                       fetch: Callable[[str], None] | None = None) -> ImportPlan:
-    """Scan and hash candidates, preparing temporary parts for oversized MP4s.
+    """Scan and hash candidates, preparing temporary audio tracks or parts for MP4s not yet uploaded.
 
     ``remote`` lists the course's Google Drive copy (course-relative path -> metadata with
     ``id``, ``size`` and ``sha256Checksum``). Files only there become placeholders that
@@ -231,8 +276,8 @@ def build_import_plan(course_dir: Path, *, include_media: bool = True,
             plan.skipped.append((relative, reason))
             continue
         size = path.stat().st_size if local else int(cloud["size"])
-        split_video = size > MAX_FILE_BYTES and path.suffix.lower() == ".mp4"
-        if not size or (size > MAX_FILE_BYTES and not split_video):
+        video = path.suffix.lower() == ".mp4"
+        if not size or (size > MAX_FILE_BYTES and not video):
             reason = t("空檔案", "empty file") if not size else t("超過 200 MB", "over 200 MB")
             plan.skipped.append((relative, reason))
             continue
@@ -256,24 +301,22 @@ def build_import_plan(course_dir: Path, *, include_media: bool = True,
             base_title = f"{label}{path.suffix.lower()}"
             suffix = path.suffix.lower()
         uploads = [Source(path, relative, digest, base_title, placeholder=not local, drive_id=drive_id)]
-        if split_video:
+        # A video uploaded whole by an earlier version stays as it is.
+        if video and digest not in completed:
             cached = part_digests.get(digest)
-            # Every part already uploaded: skip ffmpeg and split later only if a part must be re-sent.
+            # Every part already uploaded: skip ffmpeg and redo it later only if a part must be re-sent.
             if cached and all(f"{digest}:{i}:{c}" in completed for i, c in enumerate(cached, 1)):
-                uploads = [Source(path, f"{relative} (part {i})", f"{digest}:{i}:{c}",
-                                  f"{label} - part {i}.mp4", c, placeholder=True)
+                uploads = [_part_upload(path, relative, label, digest, i, len(cached), c, placeholder=True)
                            for i, c in enumerate(cached, 1)]
             else:
                 try:
                     if not local:
                         fetch(relative)
-                    uploads = []
-                    for index, part in enumerate(_split_into_plan(plan, path, relative, digest), 1):
-                        content_digest = sha256_file(part)
-                        uploads.append(Source(
-                            part, f"{relative} (part {index})", f"{digest}:{index}:{content_digest}",
-                            f"{label} - part {index}.mp4", content_digest,
-                        ))
+                        uploads = [replace(uploads[0], placeholder=False)]
+                    parts = _split_into_plan(plan, path, relative, digest)
+                    if parts:
+                        uploads = [_part_upload(part, relative, label, digest, index, len(parts), sha256_file(part))
+                                   for index, part in enumerate(parts, 1)]
                 except FileNotFoundError:
                     plan.skipped.append((relative, t("影片分割需要 ffmpeg 和 ffprobe，請確認檔案及工具可用",
                                                      "Video splitting requires ffmpeg and ffprobe; check the file and tools")))
@@ -285,10 +328,10 @@ def build_import_plan(course_dir: Path, *, include_media: bool = True,
         seen.add(digest)
         for source in uploads:
             title = source.title
-            title_stem = Path(title).stem if suffix else title
+            title_stem, title_suffix = (Path(title).stem, Path(title).suffix) if suffix else (title, "")
             counter = 2
             while title in used_titles:
-                title = f"{title_stem} ({counter}){suffix}"
+                title = f"{title_stem} ({counter}){title_suffix}"
                 counter += 1
             used_titles.add(title)
             plan.sources.append(replace(source, title=title))
