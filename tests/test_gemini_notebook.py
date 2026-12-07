@@ -17,6 +17,7 @@ from unittest.mock import patch
 from ntu_cool_materials import cli
 from ntu_cool_materials.storage import sha256_file
 from ntu_cool_materials.gemini_notebook_journal import import_lock, save_state
+from ntu_cool_materials.gemini_notebook_plan import PART_CACHE_NAME
 from ntu_cool_materials.gemini_notebook import (
     STATE_NAME, GeminiNotebookError, build_import_plan, import_plan,
     validate_notebook_url,
@@ -205,16 +206,39 @@ class GeminiNotebookTests(unittest.TestCase):
         self.assertEqual(len(adapter.calls), 1)
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg tools required")
+    def test_video_uploaded_whole_by_an_earlier_version_is_kept(self):
+        video = self.root / "lecture.mp4"
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24",
+             "-f", "lavfi", "-i", "sine=frequency=440", "-t", "2", "-c:v", "libx264", "-c:a", "aac", str(video)],
+            check=True, capture_output=True,
+        )
+        adapter = FakeAdapter()
+        with patch("ntu_cool_materials.gemini_notebook_plan._extract_audio", return_value=None):
+            self.assertEqual(import_plan(build_import_plan(self.root), adapter).uploaded, 1)
+        self.assertFalse((self.root / PART_CACHE_NAME).exists())
+        with patch("ntu_cool_materials.gemini_notebook_plan.subprocess.run", wraps=subprocess.run) as run:
+            plan = build_import_plan(self.root)
+        self.assertFalse(run.called)
+        self.assertEqual([s.title for s in plan.sources], ["lecture.mp4"])
+        self.assertEqual(import_plan(plan, adapter).unchanged, 1)
+        self.assertEqual(len(adapter.calls), 1)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg tools required")
     def test_uploaded_split_video_is_not_split_again_until_a_part_is_missing(self):
         video = self.root / "lecture.mp4"
         subprocess.run(
             ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24",
-             "-t", "4", "-c:v", "libx264", "-g", "12", str(video)],
+             "-f", "lavfi", "-i", "sine=frequency=440", "-t", "4", "-c:v", "libx264", "-g", "12",
+             "-c:a", "aac", str(video)],
             check=True, capture_output=True,
         )
         adapter = FakeAdapter()
         with patch("ntu_cool_materials.gemini_notebook_plan.MAX_FILE_BYTES", video.stat().st_size * 2 // 3):
-            first = build_import_plan(self.root)
+            # Split by a version that uploaded video parts; a lost part must still come back as that part.
+            with patch("ntu_cool_materials.gemini_notebook_plan._extract_audio", return_value=None):
+                first = build_import_plan(self.root)
+            self.assertGreaterEqual(len(first.sources), 2, first.skipped)
             self.assertEqual(import_plan(first, adapter).uploaded, len(first.sources))
             with patch("ntu_cool_materials.gemini_notebook_plan.subprocess.run", wraps=subprocess.run) as run:
                 plan = build_import_plan(self.root)

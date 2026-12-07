@@ -97,11 +97,12 @@ def _extract_audio(path: Path, output: Path) -> Path | None:
     return audio
 
 
-def _split_into_plan(plan: ImportPlan, path: Path, relative: str, digest: str) -> list[Path]:
+def _split_into_plan(plan: ImportPlan, path: Path, relative: str, digest: str, *, audio_first: bool = True) -> list[Path]:
     """Prepare a video's uploads in the plan's temporary folder, once per video.
 
     Gemini Notebook only keeps a video's speech transcript, so its audio track is uploaded instead.
     Returns [] when the original video itself should be uploaded (no readable audio, under the limit).
+    ``audio_first=False`` reproduces the video parts an earlier version uploaded.
     """
     if digest in plan._split_videos:
         return plan._split_videos[digest]
@@ -112,7 +113,7 @@ def _split_into_plan(plan: ImportPlan, path: Path, relative: str, digest: str) -
     size = path.stat().st_size
     with spinner(t(f"  正在從 {relative} 抽出聲音（{size / 1_000_000:.1f} MB）",
                    f"  Extracting audio from {relative} ({size / 1_000_000:.1f} MB)")):
-        audio = _extract_audio(path, output)
+        audio = _extract_audio(path, output) if audio_first else None
     if audio is not None and audio.stat().st_size <= MAX_FILE_BYTES:
         parts = [audio]
     elif size > MAX_FILE_BYTES:
@@ -192,7 +193,8 @@ def materialize_part(plan: ImportPlan, source: Source) -> Source | None:
     original_digest, index, _ = source.digest.split(":")
     relative = _original_relative(source)
     try:
-        parts = _split_into_plan(plan, source.path, relative, original_digest)
+        parts = _split_into_plan(plan, source.path, relative, original_digest,
+                                 audio_first=source.relative_path.endswith(" (audio)"))
     except (OSError, ValueError, subprocess.CalledProcessError):
         return None
     part = parts[int(index) - 1] if int(index) <= len(parts) else None
@@ -232,13 +234,17 @@ def build_import_plan(course_dir: Path, *, include_media: bool = True,
             f"Gemini Notebook: scanning and preparing materials ({root.name})…"), flush=True)
     plan = ImportPlan(root, fetch=fetch, drive_links=remote is not None)
     remote = remote or {}
+    # Read apart: a course that never split a video has no part cache but still has completed uploads.
     try:
         part_digests = _read_part_digests(root)
+    except (OSError, ValueError):
+        part_digests = {}
+    try:
         state = read_state(root / STATE_NAME)
         completed = {key for record in state["notebooks"].values()
                      for key, entry in record["sources"].items() if entry["status"] in ("complete", "silent")}
     except (OSError, ValueError, GeminiNotebookError):
-        part_digests, completed = {}, set()
+        completed = set()
     allowed = DOCUMENT_TYPES | (MEDIA_TYPES if include_media else set())
     seen: set[str] = set()
     used_titles: set[str] = set()
