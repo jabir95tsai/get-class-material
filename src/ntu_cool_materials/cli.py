@@ -1235,11 +1235,11 @@ def _drive_course_for(course_dir: Path):
     return _drive_courses[course_dir]
 
 
-def _prepare_cloud_course(course_dir: Path) -> dict[str, tuple[int, str | None]]:
+def _prepare_cloud_course(course_dir: Path, index: bool = True) -> dict[str, tuple[int, str | None]] | None:
     """Cloud-only download: bring down the download record and announcements; the rest stays in Drive."""
     from .drive_sync import DriveError
     try:
-        return _pull_bookkeeping(course_dir)
+        return _pull_bookkeeping(course_dir, index)
     except DriveError:
         raise
     except Exception as exc:
@@ -1255,15 +1255,26 @@ def _bookkeeping(relative: str, _item) -> bool:
     return relative == "announcements/" or ("/" not in relative and relative.startswith("."))
 
 
-def _pull_bookkeeping(course_dir: Path) -> dict[str, tuple[int, str | None]]:
+def _pull_bookkeeping(course_dir: Path, index: bool = True) -> dict[str, tuple[int, str | None]] | None:
     course = _drive_course_for(course_dir)
     print(t("正在從 Google 雲端硬碟讀取下載紀錄…", "Reading the download record from Google Drive…"), flush=True)
     course.pull(course_dir, include=_bookkeeping)
-    return course.remote_files()
+    return course.remote_files() if index else None
+
+
+def _prepare_both_course(course_dir: Path) -> None:
+    """Both: take the newer records from Drive, so another computer's downloads and imports count here."""
+    from .drive_sync import DriveError
+    try:
+        _prepare_cloud_course(course_dir, index=False)
+    except DriveError as exc:
+        # The local copy is complete, so the download can go on; stale records only cost re-downloads.
+        print(t(f"⚠ 無法從 Google 雲端硬碟讀取紀錄，這次只用本機紀錄：{exc}",
+                f"⚠ Couldn't read the records from Google Drive; using this computer's only: {exc}"))
 
 
 def _download_prepare(args: argparse.Namespace):
-    return _prepare_cloud_course if _storage(args) == "drive" else None
+    return {"drive": _prepare_cloud_course, "both": _prepare_both_course}.get(_storage(args))
 
 
 def _finish_drive(course_dir: Path, retired: list[tuple[Path, Path]], args: argparse.Namespace) -> int:
@@ -1380,8 +1391,11 @@ def _cmd_gemini_notebook(course_dir: Path | None, args: argparse.Namespace, *, g
         mark_uploaded(course_dir, False)  # the import record is about to change; keep it until it is in Drive
         try:
             drive = _drive_course_for(course_dir)
-            if _storage(args) == "both" and not getattr(args, "dry_run", False):
-                drive.push(course_dir)  # so PDFs can be linked from bytes Drive already holds
+            if _storage(args) == "both":
+                # Another computer may have imported since: without its record every file would upload again.
+                _prepare_cloud_course(course_dir, index=False)
+                if not getattr(args, "dry_run", False):
+                    drive.push(course_dir)  # so PDFs can be linked from bytes Drive already holds
         except Exception as exc:
             return _drive_failed(exc, course_dir)
     result = _run_gemini_notebook(course_dir, args, guided=guided, drive=drive)

@@ -152,6 +152,54 @@ class DriveSyncTests(unittest.TestCase):
         self.assertTrue(self.course.is_dir())
 
 
+class TwoComputersBothStorageTests(unittest.TestCase):
+    """Computer A imported into Gemini Notebook; computer B (storage 'both') must see that record."""
+
+    def setUp(self) -> None:
+        from ntu_cool_materials import cli
+        self.cli = cli
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        computer_a, self.course = root / "a" / "Course (1)", root / "b" / "Course (1)"
+        for course, record in ((computer_a, '{"from": "A"}'), (self.course, "{}")):
+            (course / "week1").mkdir(parents=True)
+            (course / "week1" / "slides.pdf").write_bytes(b"pdf")
+            (course / ".notebooklm-import.json").write_text(record, encoding="utf-8")
+        os.utime(self.course / ".notebooklm-import.json", (1000, 1000))
+        self.drive = FakeDrive()
+        with quiet():
+            DriveCourse.open(self.drive, "Course (1)").push(computer_a)
+        self.args = mock.Mock(storage="both", dry_run=False)
+        cli._drive_courses[self.course] = DriveCourse(self.drive, course_folders(self.drive)["Course (1)"])
+        self.addCleanup(cli._drive_courses.pop, self.course, None)
+
+    def record(self) -> str:
+        return (self.course / ".notebooklm-import.json").read_text(encoding="utf-8")
+
+    def test_download_takes_the_newer_record_and_keeps_files_local(self) -> None:
+        with quiet():
+            self.assertIsNone(self.cli._download_prepare(self.args)(self.course))
+        self.assertEqual(self.record(), '{"from": "A"}')
+
+    def test_import_reads_the_other_computers_record_first(self) -> None:
+        seen = []
+        with quiet(), mock.patch.object(self.cli, "_run_gemini_notebook",
+                                        side_effect=lambda *a, **k: seen.append(self.record()) or 0), \
+                mock.patch.object(self.cli, "_finish_drive", return_value=0):
+            self.assertEqual(self.cli._cmd_gemini_notebook(self.course, self.args), 0)
+        self.assertEqual(seen, ['{"from": "A"}'])
+
+    def test_unreadable_drive_lets_the_download_go_on_but_stops_the_import(self) -> None:
+        broken = mock.Mock(pull=mock.Mock(side_effect=OSError("offline")))
+        self.cli._drive_courses[self.course] = broken
+        with quiet(), mock.patch.object(self.cli, "_run_gemini_notebook") as run:
+            self.assertIsNone(self.cli._download_prepare(self.args)(self.course))
+            self.assertEqual(self.cli._cmd_gemini_notebook(self.course, self.args), 1)
+        run.assert_not_called()
+        self.assertEqual(self.record(), "{}")
+
+
 class ConsentPageTests(unittest.TestCase):
     def test_only_google_sign_in_pages_send_the_user_to_the_default_browser(self) -> None:
         from ntu_cool_materials.drive_consent import needs_sign_in
