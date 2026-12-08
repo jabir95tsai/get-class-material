@@ -479,7 +479,8 @@ def download_files(plan: CoursePlan, client: CanvasSessionClient, *, only_unlist
                     if store.artifact_current(key, target, version, verify_hash=plan.verify_files):
                         stats.skipped += 1
                         continue
-                    if info.get("locked_for_user") or info.get("hidden_for_user"):
+                    # hidden_for_user only unlists a file; a link to it still downloads.
+                    if info.get("locked_for_user"):
                         # Canvas answers 403 until unlock_at; a later run picks it up.
                         when = info.get("unlock_at") or "?"
                         print(t(f"  [locked] {target.name}（開放時間 {when}）", f"  [locked] {target.name} (unlocks {when})"))
