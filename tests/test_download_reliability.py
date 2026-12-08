@@ -419,19 +419,23 @@ class PipelineTests(unittest.TestCase):
     def test_hidden_files_tab_403_is_skipped_not_failed(self):
         self.client.list_paginated.return_value = [
             {"id": 10, "name": "Week 1", "items": [{"type": "File", "content_id": 1, "title": "Slides.pdf"},
-                                                   {"type": "File", "content_id": 2, "title": "Sol.pdf"}]}
+                                                   {"type": "File", "content_id": 2, "title": "Sol.pdf"},
+                                                   {"type": "File", "content_id": 3, "title": "Quiz.pdf"}]}
         ]
         self.client.list_course_files.side_effect = CanvasAPIError("Files hidden", status_code=403)
         self.client.get_json.side_effect = lambda path: (
             {"display_name": "Sol.pdf", "locked_for_user": True, "unlock_at": "2026-12-09T04:00:00Z"}
-            if path.endswith("/2") else {"display_name": "Slides.pdf", "size": 3})
+            if path.endswith("/2") else
+            # Hidden files are unlisted but still download by link.
+            {"display_name": "Quiz.pdf", "hidden_for_user": True, "size": 3}
+            if path.endswith("/3") else {"display_name": "Slides.pdf", "size": 3})
         def download(_fid, target, _headers, **_kwargs):
             target.write_bytes(b"new")
         with patch.object(p, "_download_canvas_file", side_effect=download) as dl:
             plan = p.download_course(course_id="1", output_dir=self.root, client=self.client,
                                      skip_announcements=True, skip_pages=True,
                                      skip_youtube=True, skip_cool_videos=True)
-        self.assertEqual(dl.call_count, 1)
+        self.assertEqual(sorted(c.args[0] for c in dl.call_args_list), ["1", "3"])
         self.assertEqual(plan.stats.pdfs.failed, [])
         self.assertTrue(plan.stats.successful)
 
