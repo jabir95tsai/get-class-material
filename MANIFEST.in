@@ -1,0 +1,2 @@
+# The sdist is built on Linux, where setup.py does not list these.
+graft bin

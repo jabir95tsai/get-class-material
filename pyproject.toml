@@ -8,6 +8,7 @@ version = "1.2.0"
 description = "One-command bulk downloader for NTU COOL (Canvas) course materials — PDFs, lecture videos, and Pages."
 readme = "README.md"
 license = "MIT"
+dynamic = ["scripts"]  # set in setup.py
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
 authors = [{ name = "jabir", email = "jabir95tsai@gmail.com" }]
@@ -44,17 +45,6 @@ excel = ["markitdown[xlsx,xls]>=0.1.2"]
 drive = ["google-api-python-client>=2.100", "google-auth-oauthlib>=1.2"]
 gemini-notebook = ["notebooklm-py[browser]==0.8.6", "markitdown[xlsx,xls]>=0.1.2", "markdown-it-py>=3,<5"]
 notebooklm = ["notebooklm-py[browser]==0.8.6", "markitdown[xlsx,xls]>=0.1.2", "markdown-it-py>=3,<5"]
-
-[tool.setuptools]
-# Not [project.scripts]: on Windows pip turns those into unsigned exes that Application Control blocks.
-script-files = [
-    "bin/get-class-material", "bin/get-class-material.cmd",
-    "bin/ntu-cool-gcm", "bin/ntu-cool-gcm.cmd",
-    "bin/ntu-cool-materials", "bin/ntu-cool-materials.cmd",
-    "bin/ntu-cool-session", "bin/ntu-cool-session.cmd",
-    "bin/ntu-cool-video", "bin/ntu-cool-video.cmd",
-    "bin/youtube-cookies", "bin/youtube-cookies.cmd",
-]
 
 [tool.setuptools.packages.find]
 where = ["src"]

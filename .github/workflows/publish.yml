@@ -63,8 +63,19 @@ jobs:
       - name: Build sdist + wheel
         run: python -m build
 
-      - name: Verify the wheel carries the sign-in client
-        run: python -m zipfile -l dist/*.whl | grep -q "ntu_cool_materials/google_drive_client.json"
+      # pip on Windows prefers these over the any wheel; they carry .cmd launchers instead of exes.
+      - name: Build Windows wheels
+        run: |
+          for platform in win32 win_amd64 win_arm64; do
+            GCM_WINDOWS_WHEEL=$platform python -m build --wheel
+            python -m zipfile -l dist/*-$platform.whl | grep -q "scripts/get-class-material.cmd"
+          done
+
+      - name: Verify the wheels carry the sign-in client
+        run: |
+          for wheel in dist/*.whl; do
+            python -m zipfile -l "$wheel" | grep -q "ntu_cool_materials/google_drive_client.json"
+          done
 
       # --- Publish with automatic retry -------------------------------------
       # Root-cause fix for flaky releases: the upload itself is reliable, but
