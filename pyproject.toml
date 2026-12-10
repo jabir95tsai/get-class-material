@@ -45,13 +45,16 @@ drive = ["google-api-python-client>=2.100", "google-auth-oauthlib>=1.2"]
 gemini-notebook = ["notebooklm-py[browser]==0.8.6", "markitdown[xlsx,xls]>=0.1.2", "markdown-it-py>=3,<5"]
 notebooklm = ["notebooklm-py[browser]==0.8.6", "markitdown[xlsx,xls]>=0.1.2", "markdown-it-py>=3,<5"]
 
-[project.scripts]
-ntu-cool-materials = "ntu_cool_materials.cli:main"
-get-class-material = "ntu_cool_materials.cli:pick_main"
-ntu-cool-gcm = "ntu_cool_materials.cli:pick_main"
-ntu-cool-video = "ntu_cool_materials.cool_video:main"
-ntu-cool-session = "ntu_cool_materials.browser_session:main"
-youtube-cookies = "ntu_cool_materials.youtube_cookies:main"
+[tool.setuptools]
+# Not [project.scripts]: on Windows pip turns those into unsigned exes that Application Control blocks.
+script-files = [
+    "bin/get-class-material", "bin/get-class-material.cmd",
+    "bin/ntu-cool-gcm", "bin/ntu-cool-gcm.cmd",
+    "bin/ntu-cool-materials", "bin/ntu-cool-materials.cmd",
+    "bin/ntu-cool-session", "bin/ntu-cool-session.cmd",
+    "bin/ntu-cool-video", "bin/ntu-cool-video.cmd",
+    "bin/youtube-cookies", "bin/youtube-cookies.cmd",
+]
 
 [tool.setuptools.packages.find]
 where = ["src"]

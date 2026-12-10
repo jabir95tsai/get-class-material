@@ -1,0 +1,6 @@
+#!python
+import sys
+
+from ntu_cool_materials.cli import pick_main
+
+sys.exit(pick_main())
