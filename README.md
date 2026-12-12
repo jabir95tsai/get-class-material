@@ -36,6 +36,8 @@ python -m pip install get-class-material
 get-class-material
 ```
 
+1.2.1 起，Windows 的指令改由 Python 直接啟動，不再產生 `get-class-material.exe`，開啟「智慧型應用程式控制」的電腦也能執行。
+
 **macOS（終端機）**
 
 ```bash
@@ -137,7 +139,7 @@ gcm_material/
 | 已安裝套件，但找不到 `get-class-material` | Windows 可用 `python -m ntu_cool_materials pick` 啟動，macOS 請改用 `python3`。 |
 | NTU COOL 登入已過期 | 執行 `get-class-material --refresh-session`，在瀏覽器完成登入。 |
 | 缺少 Chromium、FFmpeg 或 Node.js | 執行 `ntu-cool-materials doctor --fix`。若指令找不到，可改用 `python -m ntu_cool_materials doctor --fix`（macOS 用 `python3`）。 |
-| Windows 出現 WinError 4551 | 若啟動器被封鎖，可試 `python -X utf8 -m ntu_cool_materials pick`。若被封鎖的是 Chromium，可安裝 [Google Chrome](https://www.google.com/chrome/) 作為登入備援。 |
+| Windows 顯示「應用程式控制原則已封鎖此檔案」（WinError 4551） | 若被封鎖的是 `get-class-material.exe`，表示還在用 1.2.1 之前的版本：先執行 `python -m pip install --upgrade get-class-material`，再重新執行 `get-class-material`；仍無法啟動時改用 `python -m ntu_cool_materials pick`。若被封鎖的是 Chromium，可安裝 [Google Chrome](https://www.google.com/chrome/) 作為登入備援。 |
 | Windows 找不到 `winget` | 從 Microsoft Store 安裝 **App Installer**，或手動安裝 [FFmpeg](https://www.gyan.dev/ffmpeg/builds/) 和 [Node.js](https://nodejs.org/)。裝完請重開 PowerShell。 |
 | 雲端硬碟授權時 Google 說「目前無法登入帳戶」 | 工具會自動改在你平常用的瀏覽器打開授權頁，在那裡登入並按「允許」。沒有自動打開時，重新執行同一個指令。 |
 | 雲端硬碟功能顯示「尚未安裝」 | Windows 執行 `python -m pip install --upgrade "get-class-material[drive]"`，macOS 改用 `python3`。 |

@@ -1,0 +1,6 @@
+#!python
+import sys
+
+from ntu_cool_materials.cool_video import main
+
+sys.exit(main())

@@ -1,0 +1,6 @@
+#!python
+import sys
+
+from ntu_cool_materials.browser_session import main
+
+sys.exit(main())

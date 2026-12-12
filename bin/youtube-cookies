@@ -1,0 +1,6 @@
+#!python
+import sys
+
+from ntu_cool_materials.youtube_cookies import main
+
+sys.exit(main())

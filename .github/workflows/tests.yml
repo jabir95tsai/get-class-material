@@ -42,6 +42,8 @@ jobs:
           cache: pip
       - name: Install package
         run: pip install -e .
+      - name: Run the installed command
+        run: get-class-material --version
       - name: Run unit tests
         env:
           PYTHONIOENCODING: utf-8
