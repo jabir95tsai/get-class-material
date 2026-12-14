@@ -81,13 +81,16 @@ class PublicFlowTests(unittest.TestCase):
                     self.assertNotIn("slides.xyz", lines)
 
     def test_guide_hashes_each_file_only_once(self):
-        from ntu_cool_materials import gemini_notebook, gemini_notebook_api, gemini_notebook_plan
+        from ntu_cool_materials import gemini_notebook_api, gemini_notebook_plan
         with patch("ntu_cool_materials.console.stdin_is_interactive", return_value=True), \
              patch.object(gemini_notebook_plan, "sha256_file", wraps=gemini_notebook_plan.sha256_file) as hashed, \
-             patch.object(gemini_notebook_api, "GeminiNotebookAPIAdapter") as adapter, \
-             patch.object(gemini_notebook_api, "import_plan",
-                          return_value=gemini_notebook.ImportResult(notebook_url="https://notebook.google.com/notebook/x")):
-            guided_import(self.root)
+             patch.object(gemini_notebook_api, "GeminiNotebookAPIAdapter") as adapter:
+            session = adapter.return_value.__enter__.return_value
+            session.open_notebook.return_value = "https://notebook.google.com/notebook/x"
+            session.source_count.return_value = 0
+            session.ready_sources.return_value = {}
+            session.failed_titles = set()
+            guided_import(self.root, max_sources=10)
         adapter.assert_called_once()
         self.assertEqual(hashed.call_count, 3)
 

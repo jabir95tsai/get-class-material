@@ -44,7 +44,7 @@ from .core.naming import (
 )
 from .session_client import DEFAULT_BASE_URL, DROP_REQUEST_HEADER_NAMES, SESSION_ORIGIN_HEADER, CanvasSessionClient, read_headers_file
 from .session_paths import secrets_dir, storage_state_path
-from .spreadsheet_convert import SPREADSHEET_TYPES, convert_spreadsheets, markdown_path_for
+from .spreadsheet_convert import SPREADSHEET_TYPES, markdown_path_for
 from .storage import ManifestStore, atomic_write_text, course_directory_name, hide_dot_entries
 from .youtube_files import place_cached_video, youtube_cache_dir
 from .update_check import yt_dlp_command
@@ -96,6 +96,7 @@ class CoursePlan:
     remote_files: Mapping[str, tuple[int, str | None]] | None = None
     # (old, new) paths of retired course-files copies, so a cloud copy can make the same move.
     retired: list[tuple[Path, Path]] = field(default_factory=list)
+    prepare_media: Callable[[], bool] | None = None
 
     def has(self, path: Path) -> bool:
         """The file is here, or (cloud-only storage) in the cloud copy of the course."""
@@ -723,7 +724,13 @@ def download_youtube(
                 jobs.setdefault(vid, []).append((key, target))
         if not jobs:
             return stats
-        if not _tool_usable("ffmpeg"):
+        cache_paths = {vid: store.artifact_path(f"youtube-cache:{vid}", cache, f"{vid}.mp4") for vid in jobs}
+        missing = [vid for vid in jobs if vid not in existing and not store.artifact_current(
+            f"youtube-cache:{vid}", cache_paths[vid], vid, verify_hash=plan.verify_files)]
+        if missing and plan.prepare_media and not plan.prepare_media():
+            stats.failed = [f"YouTube {vid}: media setup failed" for vid in missing]
+            return stats
+        if missing and not _tool_usable("ffmpeg"):
             # Without ffmpeg yt-dlp leaves separate video/audio files it can't merge.
             import platform
             hint = {
@@ -749,14 +756,14 @@ def download_youtube(
                 ))
             stats.failed = [f"YouTube {vid}: ffmpeg is required" for vid in jobs]
             return stats
-        if _blocked_by_policy("node"):
+        if missing and _blocked_by_policy("node"):
             print(t(
                 "  ⚠ Node.js 被 Windows「應用程式控制原則」封鎖。yt-dlp 在解 YouTube JS 挑戰時可能會失敗或畫質卡在 360p。\n"
                 "     可向管理員申請放行 node.exe。",
                 "  ⚠ Node.js is blocked by Windows Application Control. yt-dlp may fail YouTube's JS challenge\n"
                 "     or cap quality at 360p. Ask your administrator to allow node.exe.",
             ))
-        elif shutil.which("node") is None:
+        elif missing and shutil.which("node") is None:
             # yt-dlp needs a JS runtime for YouTube's challenge; without it some
             # videos fail or cap at 360p.
             print(t(
@@ -765,11 +772,8 @@ def download_youtube(
                 "  ⚠ Node.js not found. yt-dlp may fail YouTube's JS challenge or cap quality\n"
                 "     at 360p. Install: winget install OpenJS.NodeJS / brew install node",
             ))
-        cache.mkdir(parents=True, exist_ok=True)
-        cache_paths = {vid: store.artifact_path(f"youtube-cache:{vid}", cache, f"{vid}.mp4") for vid in jobs}
-        missing = [vid for vid in jobs if vid not in existing and not store.artifact_current(
-            f"youtube-cache:{vid}", cache_paths[vid], vid, verify_hash=plan.verify_files)]
         if missing:
+            cache.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False, encoding="utf-8") as tf:
                 tf.write("\n".join(f"https://youtu.be/{vid}" for vid in missing))
                 urls_file = Path(tf.name)
@@ -1089,6 +1093,8 @@ def _pending_cool_videos(plan):
                 skipped += 1
             else:
                 pending.append((week, item, vid, key, target, version))
+    if pending and plan.prepare_media:
+        plan.prepare_media()  # NTU streams may require ffmpeg even without YouTube.
     return pending, skipped
 
 
@@ -1360,6 +1366,7 @@ def download_course(
     sso_timeout_sec: int = 600,
     verify_files: bool = False, workers: int = 3,
     prepare: Callable[[Path], Mapping[str, tuple[int, str | None]] | None] | None = None,
+    prepare_media: Callable[[], bool] | None = None,
 ) -> CoursePlan:
     """Download course materials using the saved headers or a refreshed session.
 
@@ -1442,6 +1449,7 @@ def download_course(
             t("plan", "plan"),
         )
         plan.verify_files = verify_files
+        plan.prepare_media = prepare_media
         plan.workers = max(1, min(workers, 4))
         plan.stats = course_stats
         print(t(f"課程: {plan.course.get('name')!r}", f"Course: {plan.course.get('name')!r}"))
@@ -1495,16 +1503,11 @@ def download_course(
             course_stats.pdfs.done += extra_files.done
             course_stats.pdfs.skipped += extra_files.skipped
             course_stats.pdfs.failed.extend(extra_files.failed)
-        if not (skip_pdfs and skip_pages):
-            # Files and Page attachments can both bring in Excel workbooks.
-            excel = convert_spreadsheets(plan.course_dir)
-            if excel.done or excel.failed:
-                print(t(f"  Excel → Markdown: 轉換 {excel.done}、失敗 {len(excel.failed)}",
-                        f"  Excel → Markdown: {excel.done} converted, {len(excel.failed)} failed"))
         if yt_cookies is None:
             yt_cookies = secrets_dir() / "youtube_cookies.txt"
         from .update_check import resolve_yt_dlp
-        yt_dlp = resolve_yt_dlp(yt_dlp) or yt_dlp
+        if not (skip_youtube and skip_cool_videos):
+            yt_dlp = resolve_yt_dlp(yt_dlp) or yt_dlp
         # Set once the user agrees to the browser-login retry, so the cool-video
         # stage reuses that answer instead of asking twice.
         youtube_login_consent = False
@@ -1512,20 +1515,6 @@ def download_course(
         if not skip_youtube:
             print(t("\n[4/5] YouTube 影片", "\n[4/5] YouTube videos"))
             yt_cookies_path = yt_cookies
-            has_youtube_jobs = any(
-                extract_youtube_ids(str(item.get("external_url") or item.get("url") or ""))
-                for week in plan.weeks
-                for item in week.items
-            )
-            # None leaves the post-failure update offer available. A bool records a prior outcome.
-            yt_dlp_update = None
-            if has_youtube_jobs:
-                from .update_check import ensure_yt_dlp_updated
-                try:
-                    yt_dlp_update = ensure_yt_dlp_updated(yt_dlp=yt_dlp, max_age_days=60)
-                except Exception:
-                    pass
-
             # Try the available credentials first so a browser-login offer can
             # report the number of videos that actually failed.
             course_stats.youtube = download_youtube(
@@ -1533,8 +1522,8 @@ def download_course(
             )
             failed_count = len(course_stats.youtube.failed)
             # A post-failure update or login retry also needs a usable ffmpeg.
-            retryable = _tool_usable("ffmpeg")
-            if failed_count > 0 and retryable and yt_dlp_update is None:
+            retryable = failed_count > 0 and _tool_usable("ffmpeg")
+            if retryable:
                 from .update_check import confirm_yt_dlp_update, update_yt_dlp
                 ok = False
                 if confirm_yt_dlp_update(t(

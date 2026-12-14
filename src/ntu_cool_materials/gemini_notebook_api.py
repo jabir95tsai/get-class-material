@@ -27,7 +27,7 @@ from .gemini_notebook_plan import build_import_plan
 from . import console
 from .i18n import t
 from .session_paths import secrets_dir
-from .spreadsheet_convert import convert_spreadsheets
+from .spreadsheet_convert import SPREADSHEET_TYPES, convert_spreadsheets
 
 
 def _announcement_content(markdown: bytes) -> list[tuple]:
@@ -618,31 +618,30 @@ def run_api_import(course_dir: Path, *, notebook_url: str | None = None,
                    plan: ImportPlan | None = None, drive=None) -> ImportResult:
     """Import or inspect course sources, reusing a supplied plan when available.
 
-    Dry-run skips Excel conversion and returns before opening the API or writing
-    the journal. Building a plan still hashes files and can split large MP4s
-    into temporary parts. Verify-only can generate Excel sidecars during local
-    preparation and connects to Gemini Notebook to check the journal's source IDs.
+    Preview lists metadata only. Verification reads existing sources without
+    conversion. A real import prepares bytes after the target has been chosen.
     """
     if max_sources is not None and max_sources < 1:
         raise GeminiNotebookError(t("來源上限必須大於零。", "The source limit must be greater than zero."))
     if notebook_url:
         notebook_url = validate_notebook_url(notebook_url)
+    deferred = plan is None and not (dry_run or verify_only)
+    options = drive_plan_options(course_dir, drive) if plan is None else {}
     if plan is None:
-        if not dry_run:
-            # Folders downloaded before Excel conversion existed still get their Markdown.
-            convert_spreadsheets(course_dir)
-        plan = build_import_plan(course_dir, include_media=include_media, **drive_plan_options(course_dir, drive))
+        plan = build_import_plan(course_dir, include_media=include_media, preview=not verify_only,
+                                 verify_only=verify_only, **options)
     print(t(f"Gemini Notebook API：{len(plan.sources)} 個候選來源。",
             f"Gemini Notebook API: {len(plan.sources)} candidate source(s)."))
-    plan.print_skipped(show_details=show_skipped)
+    if not deferred or not plan.sources:
+        plan.print_skipped(show_details=show_skipped)
     if dry_run:
         for source in plan.sources:
             print(t(f"  候選 {source.relative_path}", f"  candidate {source.relative_path}"))
-        print(t("預覽完成；未登入、未連線、未上傳。", "Preview done; nothing was logged in, connected or uploaded."))
+        print(t("預覽完成，未下載教材、轉檔或上傳。實際來源數依去重與分段結果而定。", "Preview only. No materials downloaded, converted or uploaded. Counts may change after deduplication and splitting."))
         return ImportResult()
     if not plan.sources:
         return ImportResult()
-    expected_titles = {s.title for s in plan.sources}
+    saved_titles: set[str] = set()
     state_file = plan.root / STATE_NAME
     if state_file.is_file():
         try:
@@ -650,11 +649,12 @@ def run_api_import(course_dir: Path, *, notebook_url: str | None = None,
             for nb in stored.get("notebooks", {}).values():
                 for item in nb.get("sources", {}).values():
                     if item.get("title"):
-                        expected_titles.add(item["title"])
+                        saved_titles.add(item["title"])
         except Exception:
             pass
     print(t("Gemini Notebook：正在連線並確認登入狀態…",
             "Gemini Notebook: connecting and checking sign-in…"), flush=True)
+    expected_titles = saved_titles | {s.title for s in plan.sources}
     with GeminiNotebookAPIAdapter(expected_titles, storage_path=storage_path,
                                   interactive=interactive, explicit_url=bool(notebook_url)) as adapter:
         if verify_only:
@@ -683,11 +683,41 @@ def run_api_import(course_dir: Path, *, notebook_url: str | None = None,
                                             "Some materials lack a verifiable source ID or are not ready remotely; nothing re-sent."))
             result = ImportResult(unchanged=len(plan.sources), notebook_url=url)
         else:
-            if plan.drive_links and drive is not None:
+            if plan.drive_links and drive is not None and any(s.path.suffix.lower() == ".pdf" for s in plan.sources):
                 _check_same_account(plan, drive, adapter)
             if max_sources is None:
                 max_sources = adapter.account_source_limit()
-            result = import_plan(plan, adapter, notebook_url=notebook_url, max_sources=max_sources)
+
+            def prepare() -> ImportPlan:
+                # Called under the import lock after open_notebook succeeds.
+                count = None
+
+                def check_space():
+                    nonlocal count
+                    if count is None:
+                        count = adapter.source_count()
+                    if count >= max_sources:
+                        raise GeminiNotebookError(t("筆記本已達來源上限，請先騰出空間。",
+                                                    "Notebook is full. Free a source slot first."))
+
+                workbooks = [s for s in plan.sources if s.path.suffix.lower() in SPREADSHEET_TYPES]
+                if workbooks:
+                    check_space()
+                    for source in workbooks:
+                        if not source.path.exists():
+                            options["fetch"](source.relative_path)
+                    convert_spreadsheets(course_dir)
+                ready_plan = build_import_plan(course_dir, include_media=include_media,
+                                               check_space=check_space, **options)
+                ready_plan.drive_links = plan.drive_links
+                expected_titles.clear()
+                expected_titles.update(s.title for s in ready_plan.sources)
+                expected_titles.update(saved_titles)
+                ready_plan.print_skipped(show_details=show_skipped)
+                return ready_plan
+
+            result = import_plan(plan, adapter, notebook_url=notebook_url, max_sources=max_sources,
+                                 prepare=prepare if deferred else None)
     print(t(f"Gemini Notebook API：新增 {result.uploaded}，已存在 {result.unchanged}。",
             f"Gemini Notebook API: {result.uploaded} added, {result.unchanged} already there."))
     if result.unverified:

@@ -2,9 +2,9 @@
 
 # NTU COOL Get Class Material
 
-**一行指令，把 NTU COOL 的整門課搬回你的電腦**
+**一行指令，將 NTU COOL 教材存到本機、Google 雲端硬碟，或同時保留兩份**
 
-Download NTU COOL course files, announcements, pages, and videos into organized local folders.
+Download NTU COOL course files, announcements, pages, and videos to your computer, Google Drive, or both.
 
 [![PyPI](https://img.shields.io/pypi/v/get-class-material?color=blue)](https://pypi.org/project/get-class-material/)
 [![Python](https://img.shields.io/badge/python-3.11%2B-blue)](https://www.python.org/downloads/)
@@ -17,11 +17,20 @@ Download NTU COOL course files, announcements, pages, and videos into organized 
 
 ---
 
+## 1.2.3 更新重點
+
+- **補回缺少的教材**　使用 `both` 時，重新選取課程就會比對本機與 Google 雲端硬碟。只想把教材存在本機，可選 `local`。
+- **保留下載進度**　純雲端模式會保留未完成的下載。工具在需要下載影片時才檢查影音工具。
+- **先預覽，再匯入**　Gemini Notebook 預覽不會抓回整支影片。選定筆記本後才轉檔，唯讀核對不會上傳教材。
+
+已安裝舊版的使用者可執行 `get-class-material`，看到更新提示時按 Enter。升級會保留原本的儲存設定。
+
 ## 目錄
 
 - [快速開始](#快速開始)
 - [下載結果](#下載結果)
 - [常用指令](#常用指令)
+- [儲存位置與雙向同步](#儲存位置與雙向同步)
 - [疑難排解](#疑難排解)
 - [授權、隱私與使用規範](#授權隱私與使用規範)
 
@@ -81,6 +90,10 @@ gcm_material/
 
 匯入時預設只顯示略過的檔案總數。加上 `--show-skipped` 可查看每種原因和對應的檔案，也能搭配 `--dry-run` 預覽。
 
+預覽只列出候選檔案，不下載教材、不轉檔、不連線到 Notebook。雲端課程仍需讀取 Drive 的檔案清單。選定筆記本後才會轉換 Excel／CSV、處理影片並比對重複內容，因此最後的來源數可能不同。只下載課程時會保留原始試算表，不會自動產生 Markdown。
+
+`--verify-only` 只核對現有紀錄與 Notebook 來源，不會上傳檔案或建立雲端資料夾。用雲端課程 ID 核對時，工具會把匯入紀錄和影片分段紀錄讀到獨立暫存目錄，結束後清除。指定本機課程資料夾時，則只使用本機紀錄。
+
 更新 Gemini Notebook 公告時，需要先有一個空位上傳新版。新版就緒後，工具才會依匯入紀錄的來源 ID 移除舊版。舊版工具留下的無 ID 紀錄會保留原來源，`--verify-only` 會把它列為無法核對。
 
 ## 常用指令
@@ -99,30 +112,33 @@ gcm_material/
 | 查看選項與版本 | `get-class-material --help`、`get-class-material --version` |
 | 更新工具 | Windows 用 `python -m pip install --upgrade get-class-material`，macOS 用 `python3 -m pip install --upgrade get-class-material` |
 
-<details>
-<summary>存到 Google 雲端硬碟</summary>
+## 儲存位置與雙向同步
 
-第一次執行 `get-class-material` 時會問教材要存在哪裡：
+第一次互動執行 `get-class-material` 時，請選擇教材的儲存位置。
 
 | 選項 | 說明 |
 | --- | --- |
-| 這台電腦 | 跟以前一樣，存在本機的教材資料夾 |
-| Google 雲端硬碟 | 存在「我的雲端硬碟/gcm_material」。下載時先暫存在本機，整門課上傳完成後就刪除暫存 |
-| 兩邊都存 | 本機一份，雲端硬碟一份 |
+| 這台電腦 `local` | 只存到本機教材資料夾，不同步至 Drive |
+| Google 雲端硬碟 `drive` | 存在「我的雲端硬碟/gcm_material」。下載時先暫存在本機，結束時只清除已核對大小及 SHA-256 且未再修改的副本，保留未完成的下載 |
+| 兩邊都存 `both` | 本機一份，雲端硬碟一份 |
+
+選擇「兩邊都存」後，每次下載所選課程時，工具先從 Drive 補回本機缺少的教材，再向 NTU COOL 檢查更新，最後將本機新增或較新的檔案同步到 Drive。這只會處理本次選取的課程，不會在背景同步整個資料庫。兩邊同名教材若內容不同且修改時間在同一秒，會保留兩份並提示衝突。從 Drive 下載時會先核對檔案大小與校驗碼，再將檔案放到目的地。
+
+設定儲存位置時，若拒絕搬移舊教材，工具會在本機記下目前資料夾的檔案資訊，後續同步會略過未變動的舊檔。新增或變更的檔案仍會同步。若要補傳整個資料庫，重新執行 `ntu-cool-materials storage both` 並同意搬移。單獨匯入 Notebook 時只會同步有變動的匯入和影片分段紀錄。
 
 存在雲端硬碟時，換一台電腦也能接著下載和匯入 Gemini Notebook，已經下載或匯入過的檔案不會重做。匯入時 PDF 直接用雲端硬碟連結加入，老師更新 PDF 後會在 Gemini Notebook 原地更新；影片等其他檔案只在需要上傳時才從雲端硬碟抓下來。
 
 | 要做什麼 | 指令 |
 | --- | --- |
 | 查看目前的存放位置 | `ntu-cool-materials storage` |
+| 改成只存本機 | `ntu-cool-materials storage local` |
+| 改成兩邊都存 | `ntu-cool-materials storage both` |
 | 改成雲端硬碟（會問要不要上傳本機現有的課程） | `ntu-cool-materials storage drive` |
 | 這次改用別的位置 | 加上 `--storage local`、`--storage drive` 或 `--storage both` |
 
 使用雲端硬碟要先安裝：Windows 用 `python -m pip install "get-class-material[drive]"`，macOS 改用 `python3`。雲端硬碟和 Gemini Notebook 共用同一次 Google 登入：第一次使用時登入一次 Google，再按一次「允許」就好，之後都不用再登入。工具只要求 `drive.file` 權限，只看得到自己建立的檔案。詳見[隱私權政策](https://jabir95tsai.github.io/get-class-material/privacy.html)。兩邊登入的帳號不同時會提醒，PDF 改用上傳。
 
-同步不會刪除任何一邊的檔案，兩邊不同時以修改時間較新的一份為準。請勿同時在兩台電腦處理同一門課。
-
-</details>
+同步時不會把一邊的刪除操作套用到另一邊，因此手動刪除的教材下次可能會再次出現。請勿同時在兩台電腦處理同一門課。
 
 <details>
 <summary>其他指令與相容性</summary>
@@ -139,6 +155,8 @@ gcm_material/
 
 | 遇到的狀況 | 處理方式 |
 | --- | --- |
+| Drive 有教材，但本機資料夾是空的 | 用 `ntu-cool-materials storage` 查看設定。若顯示 `drive`，請執行 `ntu-cool-materials storage both`，再執行 `get-class-material` 並選取該課程。 |
+| 同時間的檔案內容不同 | 先備份兩份檔案，確認要保留的版本後重新儲存，再同步該課程。 |
 | 找不到 `python` 或版本太舊 | 安裝 Python 3.11 以上並重開終端機。macOS 用 `python3 --version` 確認。 |
 | 已安裝套件，但找不到 `get-class-material` | Windows 可用 `python -m ntu_cool_materials pick` 啟動，macOS 請改用 `python3`。 |
 | NTU COOL 登入已過期 | 執行 `get-class-material --refresh-session`，在瀏覽器完成登入。 |

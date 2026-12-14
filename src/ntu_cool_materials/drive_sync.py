@@ -2,7 +2,7 @@
 
 Courses live under My Drive/gcm_material with the same layout as the local
 library. Downloads, resumes and video splits need real files, so cloud-only storage
-works in a staging folder that is removed once everything in it is in Drive.
+works in a staging folder. Only verified copies are removed at exit.
 When both sides have a file and they differ, the newer one wins. Sync never deletes.
 """
 from __future__ import annotations
@@ -12,10 +12,11 @@ import hashlib
 import importlib.util
 import json
 import os
-import shutil
 import subprocess
 import sys
+import tempfile
 import webbrowser
+from functools import lru_cache
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -23,14 +24,14 @@ from typing import Any
 
 from .i18n import t
 from .session_paths import secrets_dir
-from .storage import atomic_write_text
+from .storage import atomic_write_text, sha256_file
 
 # drive.file only reaches files this app created, never the rest of the user's Drive.
 SCOPES = ["https://www.googleapis.com/auth/drive.file"]
 ROOT_NAME = "gcm_material"
 FOLDER = "application/vnd.google-apps.folder"
 # Rebuilt by later runs, only present mid-transfer, or one computer's import lock.
-SKIP_DIRS = {".media-cache"}
+SKIP_DIRS = {".media-cache", ".secrets", ".git"}
 SKIP_SUFFIXES = (".part", ".part.json", ".tmp", ".notebooklm-import.guard", ".notebooklm-import.lock")
 
 
@@ -73,30 +74,101 @@ def save_storage(choice: str) -> None:
 
 
 def staging_root() -> Path:
-    """Where cloud-only storage downloads before uploading; emptied after each fully uploaded course."""
+    """Cloud-only transfers and incomplete downloads live here."""
     return _home() / "drive-staging"
 
 
-_uploaded: set[Path] = set()
+def _stamp(path: Path) -> list[int]:
+    stat = path.stat()
+    return [stat.st_size, stat.st_mtime_ns, stat.st_dev, stat.st_ino]
+
+
+def _files(root: Path):
+    def fail(error):
+        raise error  # Incomplete snapshots could expose files excluded from migration.
+
+    for directory, dirs, files in os.walk(root, onerror=fail):
+        dirs[:] = [d for d in dirs if not _skipped(d) and not (Path(directory) / d).is_symlink()]
+        for name in files:
+            path = Path(directory) / name
+            if not _skipped(name) and not path.is_symlink() and path.is_file():
+                yield path
+
+
+def _exclusion_path(library: Path) -> Path:
+    key = hashlib.sha256(os.fsencode(os.path.normcase(str(library.resolve())))).hexdigest()
+    return _home() / "local-only" / f"{key}.json"
+
+
+def remember_local_files(library: Path, courses: list[Path]) -> None:
+    """Keep unchanged files from a declined migration off Drive across restarts."""
+    snapshot = {course.name: {p.relative_to(course).as_posix(): _stamp(p) for p in _files(course)}
+                for course in courses if not course.is_symlink()}
+    atomic_write_text(_exclusion_path(library), json.dumps(snapshot))
+
+
+def local_only(course: Path) -> dict:
+    try:
+        return json.loads(_exclusion_path(course.parent).read_text(encoding="utf-8")).get(course.name, {})
+    except FileNotFoundError:
+        return {}
+
+
+# Only delete files whose bytes were confirmed on Drive and haven't changed since.
+_uploaded: dict[Path, dict[Path, list[int]]] = {}
 _cleanup_registered = False
 
 
 def mark_uploaded(course_dir: Path, done: bool) -> None:
-    """Remember whether a staging course is fully in Drive; complete ones are removed at exit."""
     global _cleanup_registered
     if not _cleanup_registered:
         atexit.register(_remove_uploaded)
         _cleanup_registered = True
     if done:
-        _uploaded.add(course_dir)
+        _uploaded.setdefault(course_dir, {})
     else:
-        _uploaded.discard(course_dir)
+        _uploaded.pop(course_dir, None)
+
+
+def confirm_staged(course_dir: Path, path: Path, item: dict, *, required: bool = True) -> None:
+    if course_dir.resolve().parent != staging_root().resolve() or path.is_symlink():
+        return
+    stamp = _stamp(path)
+    digest = item.get("sha256Checksum")
+    if (int(item.get("size", -1)) != stamp[0] or not digest or sha256_file(path) != digest
+            or stamp != _stamp(path)):
+        if not required:
+            return
+        raise DriveError(t(f"無法確認雲端副本，保留本機檔案：{path.name}",
+                           f"Cloud copy not verified. Kept local file: {path.name}"))
+    mark_uploaded(course_dir, True)
+    _uploaded[course_dir][path] = stamp
 
 
 def _remove_uploaded() -> None:
-    for course_dir in _uploaded:
-        if course_dir.resolve().is_relative_to(staging_root().resolve()):
-            shutil.rmtree(course_dir, ignore_errors=True)
+    for course_dir, files in _uploaded.items():
+        if course_dir.resolve().parent != staging_root().resolve() or course_dir.is_symlink():
+            continue
+        # YouTube cache hard links can be discarded together with the verified copy.
+        identities = {tuple(stamp) for stamp in files.values() if stamp[-1]}
+        for path in (course_dir / ".media-cache").rglob("*"):
+            try:
+                stamp = _stamp(path)
+                if path.is_file() and tuple(stamp) in identities and not _skipped(path.name):
+                    files[path] = stamp
+            except OSError:
+                continue
+        for path, stamp in files.items():
+            try:
+                if not path.is_symlink() and path.resolve().is_relative_to(course_dir.resolve()) and _stamp(path) == stamp:
+                    path.unlink()
+            except OSError:
+                continue
+        for directory, _, _ in os.walk(course_dir, topdown=False):
+            try:
+                Path(directory).rmdir()  # Never remove unverified files, partial downloads or new writes.
+            except OSError:
+                pass
     _uploaded.clear()
 
 
@@ -221,7 +293,7 @@ class Drive:
         self._service.files().update(fileId=file_id, addParents=new_parent, removeParents=old_parent,
                                      fields="id").execute()
 
-    def upload(self, path: Path, parent_id: str, file_id: str | None) -> None:
+    def upload(self, path: Path, parent_id: str, file_id: str | None) -> dict[str, Any]:
         from googleapiclient.http import MediaFileUpload
 
         stat = path.stat()
@@ -229,11 +301,11 @@ class Drive:
         media = MediaFileUpload(str(path), resumable=stat.st_size > 0)
         body = {"modifiedTime": _rfc3339(stat.st_mtime)}
         files = self._service.files()
+        fields = "id,size,sha256Checksum"
         if file_id:
-            files.update(fileId=file_id, body=body, media_body=media, fields="id").execute()
-        else:
-            files.create(body={**body, "name": path.name, "parents": [parent_id]},
-                         media_body=media, fields="id").execute()
+            return files.update(fileId=file_id, body=body, media_body=media, fields=fields).execute()
+        return files.create(body={**body, "name": path.name, "parents": [parent_id]},
+                            media_body=media, fields=fields).execute()
 
     def download(self, file_id: str, target: Path, modified: str) -> None:
         from googleapiclient.http import MediaIoBaseDownload
@@ -261,7 +333,9 @@ def _seconds(rfc3339: str) -> int:
     return int(datetime.fromisoformat(rfc3339).timestamp())
 
 
-def _md5(path: Path) -> str:
+@lru_cache(maxsize=2048)
+def _md5(path: Path, stamp: tuple[int, ...]) -> str:
+    """Reuse a digest across pull and push only for the same file version."""
     digest = hashlib.md5(usedforsecurity=False)
     with path.open("rb") as file:
         for chunk in iter(lambda: file.read(1024 * 1024), b""):
@@ -274,42 +348,102 @@ def _newer(local: Path, remote: dict[str, Any]) -> str | None:
     stat = local.stat()
     remote_time = _seconds(remote["modifiedTime"])
     if int(remote.get("size", -1)) == stat.st_size:
-        if remote_time == int(stat.st_mtime):
+        stamp = tuple(_stamp(local))
+        if remote.get("md5Checksum") == _md5(local, stamp) or (
+                not remote.get("md5Checksum") and remote.get("sha256Checksum") == sha256_file(local)):
             return None
-        if remote.get("md5Checksum") == _md5(local):
-            # Same bytes: align the clock so the next run skips the hash.
-            os.utime(local, (remote_time, remote_time))
-            return None
+    # Drive timestamps are stored to whole seconds. Don't pick a winner
+    # for two different materials saved in the same second.
+    if int(stat.st_mtime) == remote_time and not local.name.startswith("."):
+        return "conflict"
     return "local" if int(stat.st_mtime) >= remote_time else "remote"
 
 
+def _linked(path: Path) -> bool:
+    # Directory junctions on Windows are reparse points, not symlinks.
+    return path.is_symlink() or (path.exists() and bool(getattr(path.lstat(), "st_file_attributes", 0) & 0x400))
+
+
+def _receive(drive: Drive, item: dict, target: Path) -> None:
+    """Verify an isolated transfer before publishing it, leaving any Canvas .part intact."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    before = _stamp(target) if target.exists() else None
+    with tempfile.TemporaryDirectory(dir=target.parent, prefix=".drive-transfer-") as tmp:
+        staged = Path(tmp) / target.name
+        drive.download(item["id"], staged, item["modifiedTime"])
+        digest = item.get("sha256Checksum")
+        matches = sha256_file(staged) == digest if digest else (
+            item.get("md5Checksum") == _md5(staged, tuple(_stamp(staged))))
+        if staged.stat().st_size != int(item["size"]) or not matches:
+            raise DriveError(t(f"下載校驗失敗，未替換檔案：{target.name}",
+                               f"Download verification failed. File not replaced: {target.name}"))
+        if _linked(target) or (before is not None and (not target.exists() or _stamp(target) != before)):
+            raise DriveError(t(f"下載期間本機檔案已變更：{target.name}",
+                               f"Local file changed during download: {target.name}"))
+        if before is not None:
+            staged.replace(target)
+        else:
+            # Publish exclusively if another download may have completed in parallel.
+            try:
+                if os.name == "nt":
+                    staged.rename(target)  # Windows rename fails if the destination exists.
+                else:
+                    os.link(staged, target)
+            except FileExistsError as exc:
+                raise DriveError(t(f"本機已新增同名檔案：{target.name}",
+                                   f"Local file appeared during download: {target.name}")) from exc
+            except OSError:
+                # FAT/exFAT do not support hard links. Never overwrite an existing file.
+                import shutil
+                with staged.open("rb") as src, target.open("xb") as dst:
+                    shutil.copyfileobj(src, dst)
+                os.utime(target, ns=(staged.stat().st_mtime_ns,) * 2)
+
+
 def _skipped(name: str) -> bool:
-    return name in SKIP_DIRS or name.endswith(SKIP_SUFFIXES) or name.startswith(".notebooklm-import.lock.")
+    return (name in SKIP_DIRS or name.endswith(SKIP_SUFFIXES)
+            or name.startswith((".drive-transfer-", ".notebooklm-import.lock.", ".notebooklm-upload-", ".notebooklm-state-")))
 
 
 def _safe_name(name: str) -> bool:
     """Drive names are free text; only a plain single path component may become a local file."""
+    if os.name == "nt":
+        reserved = os.path.isreserved(name) if hasattr(os.path, "isreserved") else Path(name).is_reserved()
+        if ":" in name or name.rstrip(". ") != name or reserved:
+            return False
     return name not in {"", ".", ".."} and "/" not in name and "\\" not in name and Path(name).name == name
 
 
-def push(drive: Drive, local_dir: Path, folder_id: str, *, label: str = "") -> int:
+def push(drive: Drive, local_dir: Path, folder_id: str, *, label: str = "",
+         excluded: dict | None = None, only: set[str] | None = None, staged: Path | None = None) -> int:
     """Upload new and locally newer files under ``local_dir``; return how many were sent."""
     remote = drive.children(folder_id)
     folders = {r["name"]: r["id"] for r in remote if r["mimeType"] == FOLDER}
     files = {r["name"]: r for r in remote if r["mimeType"] != FOLDER}
     sent = 0
-    for path in sorted(local_dir.iterdir()):
-        if _skipped(path.name) or path.is_symlink():
+    paths = local_dir.iterdir() if only is None else (local_dir / name for name in only)
+    for path in sorted(paths):
+        if _skipped(path.name) or _linked(path):
             continue
         if path.is_dir():
+            if excluded and path.name == ".previous-course-files":
+                continue
             child = folders.get(path.name) or drive.create_folder(folder_id, path.name)
-            sent += push(drive, path, child, label=f"{label}{path.name}/")
+            sent += push(drive, path, child, label=f"{label}{path.name}/", excluded=excluded, staged=staged)
         elif path.is_file():
+            if excluded and excluded.get(label + path.name) == _stamp(path):
+                continue
             existing = files.get(path.name)
-            if existing is None or _newer(path, existing) == "local":
+            direction = "local" if existing is None else _newer(path, existing)
+            if direction == "conflict":
+                raise DriveError(t(f"同時間的檔案內容不同，已保留兩份：{label}{path.name}",
+                                   f"Different files with the same timestamp. Kept both: {label}{path.name}"))
+            if direction == "local":
                 print(f"  ↑ {label}{path.name}", flush=True)
-                drive.upload(path, folder_id, existing and existing["id"])
+                existing = drive.upload(path, folder_id, existing and existing["id"])
                 sent += 1
+            if staged is not None:
+                confirm_staged(staged, path, existing or {})
     return sent
 
 
@@ -328,6 +462,8 @@ def pull(drive: Drive, folder_id: str, local_dir: Path, *, label: str = "",
             print(t(f"  略過無法當作檔名的項目：{name!r}", f"  skipped an item that can't be a file name: {name!r}"))
             continue
         target = local_dir / name
+        if _linked(target):
+            continue
         folder = item["mimeType"] == FOLDER
         if include is not None and not include(f"{label}{name}{'/' if folder else ''}", item):
             continue
@@ -336,7 +472,7 @@ def pull(drive: Drive, folder_id: str, local_dir: Path, *, label: str = "",
         elif "size" in item and (not target.exists() or _newer(target, item) == "remote"):
             # Google Docs and other native files have no size and no bytes to download.
             print(f"  ↓ {label}{name}", flush=True)
-            drive.download(item["id"], target, item["modifiedTime"])
+            _receive(drive, item, target)
             received += 1
     return received
 
@@ -397,9 +533,10 @@ class DriveCourse:
     def pull(self, course_dir: Path, include: Callable[[str, dict[str, Any]], bool] | None = None) -> int:
         return pull(self.drive, self.folder_id, course_dir, include=include)
 
-    def push(self, course_dir: Path) -> int:
+    def push(self, course_dir: Path, *, only: set[str] | None = None) -> int:
         self._index = None
-        return push(self.drive, course_dir, self.folder_id)
+        staged = course_dir if course_dir.resolve().parent == staging_root().resolve() else None
+        return push(self.drive, course_dir, self.folder_id, excluded=local_only(course_dir), only=only, staged=staged)
 
     def account_email(self) -> str | None:
         return self.drive.account_email()
@@ -407,6 +544,9 @@ class DriveCourse:
     def fetch(self, relative: str, target: Path) -> None:
         item = self.index()[relative]
         self.drive.download(item["id"], target, item["modifiedTime"])
+        if item.get("sha256Checksum"):
+            root = target.parents[len(Path(relative).parts) - 1]
+            confirm_staged(root, target, item)
 
     def move(self, moves: list[tuple[str, str]]) -> None:
         """Mirror local renames (course-relative POSIX paths) for files Drive already has."""

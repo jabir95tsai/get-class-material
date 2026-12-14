@@ -45,10 +45,13 @@ def read_state(path: Path) -> dict:
 
 
 def save_state(path: Path, state: dict) -> None:
+    content = json.dumps(state, ensure_ascii=False, indent=2)
+    if path.is_file() and path.read_text(encoding="utf-8") == content:
+        return  # Preserve the verified file identity and timestamp on a no-op import.
     fd, tmp = tempfile.mkstemp(prefix=".notebooklm-state-", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump(state, stream, ensure_ascii=False, indent=2)
+            stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(tmp, path)

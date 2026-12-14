@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import shutil
 import tempfile
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
@@ -99,7 +100,8 @@ def _add_by_link(plan: ImportPlan, source: Source, adapter: NotebookAdapter, rec
 
 
 def import_plan(plan: ImportPlan, adapter: NotebookAdapter, *, notebook_url: str | None = None,
-                max_sources: int = 50) -> ImportResult:
+                max_sources: int = 50,
+                prepare: Callable[[], ImportPlan] | None = None) -> ImportResult:
     if max_sources < 1:
         raise GeminiNotebookError(t("來源上限必須大於零。", "The source limit must be greater than zero."))
     if not plan.sources:
@@ -113,7 +115,9 @@ def import_plan(plan: ImportPlan, adapter: NotebookAdapter, *, notebook_url: str
         url = validate_notebook_url(adapter.open_notebook(target, plan.root.name))
         state["default_url"] = url
         record = state["notebooks"].setdefault(url, {"sources": {}})["sources"]
-        save_state(path, state)  # Save the notebook before starting any upload.
+        save_state(path, state)  # Keep the chosen notebook even if media preparation fails.
+        if prepare is not None:
+            plan = prepare()
         save_part_digests(plan)
         ready = adapter.ready_sources()
         repaired = reconcile_legacy_sources(plan, record, ready, adapter)
@@ -211,20 +215,6 @@ def import_plan(plan: ImportPlan, adapter: NotebookAdapter, *, notebook_url: str
             used_titles.add(title)
             pending.append(replace(source, title=title))
         save_state(path, state)
-        for source in [s for s in pending if s.placeholder and not _by_link(plan, s)]:
-            pending.remove(source)
-            real = materialize(plan, source)
-            if real is None:
-                print(t(f"  ⚠ 略過 {source.relative_path}：重新分割或下載後與先前的內容不同。",
-                        f"  ⚠ Skipped {source.relative_path}: re-splitting or downloading didn't reproduce the earlier content."))
-                result.skipped += 1
-            elif source.digest.count(":") != 2 and is_silent(real.path):
-                # Cloud-only media is checked for sound once it is here.
-                record[source.digest] = {"title": source.title, "status": "silent"}
-                print(t(f"  ⚠ 略過 {source.relative_path}：整段沒有聲音，Gemini Notebook 無法處理。",
-                        f"  ⚠ Skipped {source.relative_path}: no audible sound; Gemini Notebook can't process it."))
-            else:
-                pending.append(real)
         for source in confirmed:
             remove_superseded(source)
         current_count = adapter.source_count()
@@ -261,6 +251,10 @@ def import_plan(plan: ImportPlan, adapter: NotebookAdapter, *, notebook_url: str
                     result.skipped += 1
                     continue
                 source = real
+                if source.digest.count(":") != 2 and is_silent(real.path):
+                    record[source.digest] = {"title": source.title, "status": "silent"}
+                    save_state(path, state)
+                    continue
             # Verify the staged copy against the planned digest before recording the upload.
             with tempfile.TemporaryDirectory(prefix=".notebooklm-upload-", dir=plan.root) as tmp:
                 staged_name = source.title if Path(source.title).suffix else f"{source.title}{source.path.suffix}"

@@ -20,6 +20,7 @@ from .i18n import t
 from .gemini_notebook_journal import STATE_NAME, read_state
 from .gemini_notebook_models import ANNOUNCEMENT_PATHS, GeminiNotebookError, ImportPlan, Source
 from .spinner import spinner
+from .spreadsheet_convert import SPREADSHEET_TYPES
 from .storage import atomic_write_text, sha256_file
 
 
@@ -218,6 +219,8 @@ def _walk_order(relative: str) -> tuple[tuple[int, str], ...]:
 
 
 def build_import_plan(course_dir: Path, *, include_media: bool = True,
+                      preview: bool = False, verify_only: bool = False,
+                      check_space: Callable[[], None] | None = None,
                       remote: dict[str, dict[str, Any]] | None = None,
                       fetch: Callable[[str], None] | None = None) -> ImportPlan:
     """Scan and hash candidates, preparing temporary audio tracks or parts for MP4s not yet uploaded.
@@ -246,6 +249,8 @@ def build_import_plan(course_dir: Path, *, include_media: bool = True,
     except (OSError, ValueError, GeminiNotebookError):
         completed = set()
     allowed = DOCUMENT_TYPES | (MEDIA_TYPES if include_media else set())
+    if preview:
+        allowed |= SPREADSHEET_TYPES
     seen: set[str] = set()
     used_titles: set[str] = set()
     def fail_scan(exc):
@@ -287,7 +292,23 @@ def build_import_plan(course_dir: Path, *, include_media: bool = True,
             reason = t("空檔案", "empty file") if not size else t("超過 200 MB", "over 200 MB")
             plan.skipped.append((relative, reason))
             continue
+        if preview:
+            # One candidate per original, before deduplication and media splitting.
+            if path.suffix.lower() in SPREADSHEET_TYPES and relative + ".md" in candidates:
+                sidecar = candidates[relative + ".md"]
+                if local and sidecar.is_file() and sidecar.stat().st_mtime >= path.stat().st_mtime:
+                    continue
+                if not local and relative + ".md" in remote:
+                    if remote[relative + ".md"].get("modifiedTime", "") >= cloud.get("modifiedTime", ""):
+                        continue
+            plan.sources.append(Source(path, relative, "", name, placeholder=True))
+            continue
         if not local and not cloud.get("sha256Checksum"):
+            if verify_only:
+                raise GeminiNotebookError(t(f"缺少雲端校驗碼，無法唯讀核對：{relative}",
+                                            f"Cannot verify without a Drive checksum: {relative}"))
+            if check_space:
+                check_space()
             fetch(relative)  # Drive gave no checksum to plan with
             local = True
         digest = sha256_file(path) if local else cloud["sha256Checksum"]
@@ -311,10 +332,12 @@ def build_import_plan(course_dir: Path, *, include_media: bool = True,
         if video and digest not in completed:
             cached = part_digests.get(digest)
             # Every part already uploaded: skip ffmpeg and redo it later only if a part must be re-sent.
-            if cached and all(f"{digest}:{i}:{c}" in completed for i, c in enumerate(cached, 1)):
+            if cached and (verify_only or all(f"{digest}:{i}:{c}" in completed for i, c in enumerate(cached, 1))):
                 uploads = [_part_upload(path, relative, label, digest, i, len(cached), c, placeholder=True)
                            for i, c in enumerate(cached, 1)]
-            else:
+            elif not verify_only:
+                if check_space:
+                    check_space()
                 try:
                     if not local:
                         fetch(relative)

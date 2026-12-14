@@ -545,17 +545,14 @@ def check_youtube_cookies(cookies_path: Path) -> CheckResult:
 
 # ---- entry points ----
 
-def _all_checks(headers_path: Path, youtube_cookies_path: Path) -> list[CheckResult]:
-    return [
-        check_python(),
-        check_playwright_chromium(),
-        check_yt_dlp(),
-        check_node(),
-        check_ffmpeg(),
-        check_scripts_on_path(),
-        check_ntu_session(headers_path),
-        check_youtube_cookies(youtube_cookies_path),
-    ]
+def _all_checks(headers_path: Path, youtube_cookies_path: Path, scope: str = "all") -> list[CheckResult]:
+    checks = []
+    if scope != "media":
+        checks.extend([check_python(), check_playwright_chromium(), check_scripts_on_path(),
+                       check_ntu_session(headers_path)])
+    if scope != "base":
+        checks.extend([check_yt_dlp(), check_node(), check_ffmpeg(), check_youtube_cookies(youtube_cookies_path)])
+    return checks
 
 
 def _emit(check: CheckResult) -> None:
@@ -659,7 +656,7 @@ def _save_setup_state(path: Path, state: dict) -> None:
 
 
 def _offer_recommended(missing: list[CheckResult], *, headers_path: Path, youtube_cookies_path: Path,
-                       state_path: Path, input_fn, now: float) -> None:
+                       state_path: Path, input_fn, now: float, scope: str = "all") -> None:
     """Ask once before installing optional tools; remember a "no" or a failure."""
     state = _load_setup_state(state_path)
     snoozed = state.get("snoozed") if isinstance(state.get("snoozed"), dict) else {}
@@ -709,7 +706,7 @@ def _offer_recommended(missing: list[CheckResult], *, headers_path: Path, youtub
         if c.auto_install():
             installed.add(c.name)
         print()
-    after = {c.name: c for c in _all_checks(headers_path, youtube_cookies_path)}
+    after = {c.name: c for c in _all_checks(headers_path, youtube_cookies_path, scope)}
     for c in due:
         if after.get(c.name, c).ok:
             snoozed.pop(c.name, None)
@@ -731,6 +728,7 @@ def ensure_ready(
     headers_path: Path = Path(".secrets/ntu_cool_headers.txt"),
     youtube_cookies_path: Path = Path(".secrets/youtube_cookies.txt"),
     state_path: Path | None = None,
+    scope: str = "all",
     input_fn=None,
     now: float | None = None,
 ) -> bool:
@@ -751,7 +749,7 @@ def ensure_ready(
     # take time even when all the required tools are already installed.
     from .spinner import spinner
     with spinner(t("檢查環境中…", "Checking your setup…")):
-        initial = [c for c in _all_checks(headers_path, youtube_cookies_path) if c.name in relevant]
+        initial = [c for c in _all_checks(headers_path, youtube_cookies_path, scope) if c.name in relevant]
     missing_blocking = [c for c in initial if not c.ok and c.name in BLOCKING_NAMES]
     missing_recommended = [c for c in initial if not c.ok and c.name in RECOMMENDED_NAMES]
 
@@ -778,7 +776,7 @@ def ensure_ready(
                 print(f"  → {c.name}")
                 c.auto_install()
                 print()
-            still = [c for c in _all_checks(headers_path, youtube_cookies_path)
+            still = [c for c in _all_checks(headers_path, youtube_cookies_path, scope)
                      if not c.ok and c.name in BLOCKING_NAMES]
         if still:
             print(t("自動安裝後必要項目仍有問題:\n", "Required items still failing after auto-install:\n"))
@@ -790,5 +788,5 @@ def ensure_ready(
     if missing_recommended:
         _offer_recommended(missing_recommended, headers_path=headers_path,
                            youtube_cookies_path=youtube_cookies_path, state_path=state_path,
-                           input_fn=input_fn, now=time.time() if now is None else now)
+                           input_fn=input_fn, scope=scope, now=time.time() if now is None else now)
     return True

@@ -252,7 +252,7 @@ def ensure_yt_dlp_updated(
 AUTO_UPDATE_PACKAGES = ("yt-dlp", "playwright")
 
 
-def auto_update_dependencies(secrets_dir: Path, *, fetch=None, run=subprocess.run) -> None:
+def auto_update_dependencies(secrets_dir: Path, *, packages: tuple[str, ...] = AUTO_UPDATE_PACKAGES, fetch=None, run=subprocess.run) -> None:
     """Update installed yt-dlp and Playwright packages with newer PyPI versions.
 
     The picker calls this before its first Playwright check. Each package uses
@@ -261,7 +261,7 @@ def auto_update_dependencies(secrets_dir: Path, *, fetch=None, run=subprocess.ru
     """
     import importlib.metadata
     from .i18n import t
-    for package in AUTO_UPDATE_PACKAGES:
+    for package in packages:
         try:
             current = importlib.metadata.version(package)
         except Exception:

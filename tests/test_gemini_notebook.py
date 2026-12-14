@@ -297,26 +297,18 @@ class GeminiNotebookTests(unittest.TestCase):
                 validate_notebook_url(url)
         self.assertEqual(validate_notebook_url(URL + "?authuser=0#foo"), URL)
 
-    def test_dry_run_prepares_temporary_video_parts_only_when_media_is_included(self):
+    def test_dry_run_lists_originals_without_hashing_or_splitting(self):
         video = self.file("week1/video.mp4", b"123456789")
         notes = self.file("notes.md", b"notes")
         workbook = self.file("grades.xlsx", b"workbook")
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
-
-        def split(source, output, size):
-            self.assertEqual((source, size), (video, 9))
-            self.assertTrue(output.is_relative_to(scratch))
-            parts = [output / "part1.mp4", output / "part2.mp4"]
-            for part in parts:
-                part.write_bytes(b"part")
-            return parts
 
         for media in (True, False):
             with (
                 self.subTest(media=media),
                 patch.object(tempfile, "tempdir", str(scratch)),
                 patch("ntu_cool_materials.gemini_notebook_plan.MAX_FILE_BYTES", 8),
-                patch("ntu_cool_materials.gemini_notebook_plan._split_video", side_effect=split) as splitter,
+                patch("ntu_cool_materials.gemini_notebook_plan._split_into_plan") as splitter,
                 patch("ntu_cool_materials.gemini_notebook_plan.sha256_file", wraps=sha256_file) as hash_file,
                 patch("ntu_cool_materials.gemini_notebook_api.convert_spreadsheets") as convert,
                 patch("ntu_cool_materials.gemini_notebook_api.GeminiNotebookAPIAdapter") as api,
@@ -327,11 +319,9 @@ class GeminiNotebookTests(unittest.TestCase):
                 if not media:
                     args.append("--gemini-notebook-no-media")
                 self.assertEqual(cli.main(args), 0)
-                hashed_paths = [call.args[0] for call in hash_file.call_args_list]
-                self.assertIn(notes, hashed_paths)
-                self.assertEqual(video in hashed_paths, media)
-                self.assertEqual(splitter.call_count, int(media))
-                self.assertEqual("week1/video.mp4 (part 2)" in preview.getvalue(), media)
+                hash_file.assert_not_called()
+                splitter.assert_not_called()
+                self.assertEqual("week1/video.mp4" in preview.getvalue(), media)
                 api.assert_not_called()
                 convert.assert_not_called()
                 self.assertEqual({p for p in self.root.rglob("*") if p.is_file()}, {video, notes, workbook})

@@ -50,9 +50,10 @@ class FakeDrive(Drive):
         assert self.items[file_id]["parent"] == old_parent
         self.items[file_id]["parent"] = new_parent
 
-    def upload(self, path: Path, parent_id: str, file_id: str | None) -> None:
+    def upload(self, path: Path, parent_id: str, file_id: str | None) -> dict[str, Any]:
         file_id = file_id or self.add(parent_id, path.name, "application/octet-stream")
         self._write(file_id, path.read_bytes(), path.stat().st_mtime)
+        return self.items[file_id].copy()
 
     def download(self, file_id: str, target: Path, modified: str) -> None:
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -170,7 +171,7 @@ class TwoComputersBothStorageTests(unittest.TestCase):
         self.drive = FakeDrive()
         with quiet():
             DriveCourse.open(self.drive, "Course (1)").push(computer_a)
-        self.args = mock.Mock(storage="both", dry_run=False)
+        self.args = mock.Mock(storage="both", dry_run=False, verify_only=False)
         cli._drive_courses[self.course] = DriveCourse(self.drive, course_folders(self.drive)["Course (1)"])
         self.addCleanup(cli._drive_courses.pop, self.course, None)
 
@@ -181,6 +182,106 @@ class TwoComputersBothStorageTests(unittest.TestCase):
         with quiet():
             self.assertIsNone(self.cli._download_prepare(self.args)(self.course))
         self.assertEqual(self.record(), '{"from": "A"}')
+
+    def test_both_backfills_missing_materials_before_download_and_pushes_only_local_changes(self):
+        cloud = self.cli._drive_courses[self.course]
+        week = self.drive.create_folder(cloud.folder_id, "week14")
+        self.drive.add(week, "Lecture 10.pdf", "application/pdf", b"lecture", 5000)
+        self.drive.add(week, "answer.pdf", "application/pdf", b"old", 5000)
+        self.drive.add(week, "movie.mp4.part", "video/mp4", b"incomplete")
+        local = self.course / "week14"
+        local.mkdir()
+        (local / "new.pdf").write_bytes(b"local")
+        (local / "answer.pdf").write_bytes(b"new")
+        (local / "Lecture 10.pdf.part").write_bytes(b"resume")
+        with quiet(), mock.patch.object(self.drive, "download", wraps=self.drive.download) as download, \
+                mock.patch.object(self.drive, "upload", wraps=self.drive.upload) as upload:
+            self.cli._download_prepare(self.args)(self.course)
+            self.assertEqual((local / "Lecture 10.pdf").read_bytes(), b"lecture")
+            self.assertEqual((local / "Lecture 10.pdf.part").read_bytes(), b"resume")
+            self.assertFalse((local / "movie.mp4.part").exists())
+            self.assertEqual((local / "answer.pdf").read_bytes(), b"new")
+            self.assertEqual(self.cli._finish_drive(self.course, [], self.args), 0)
+            self.assertEqual({call.args[0].name for call in upload.call_args_list}, {"new.pdf", "answer.pdf"})
+            download.reset_mock()
+            upload.reset_mock()
+            self.cli._download_prepare(self.args)(self.course)
+            self.assertEqual(self.cli._finish_drive(self.course, [], self.args), 0)
+            download.assert_not_called()
+            upload.assert_not_called()
+
+    def test_bad_remote_download_preserves_original_and_resume_file(self):
+        cloud = self.cli._drive_courses[self.course]
+        item = self.drive.add(cloud.folder_id, "old.pdf", "application/pdf", b"cloud", 5000)
+        self.drive.data[item] = b"wrong"
+        path = self.course / "old.pdf"
+        path.write_bytes(b"original")
+        os.utime(path, (10, 10))
+        with quiet(), self.assertRaises(drive_sync.DriveError):
+            cloud.pull(self.course)
+        self.assertEqual(path.read_bytes(), b"original")
+
+    def test_local_edit_during_pull_survives(self):
+        cloud = self.cli._drive_courses[self.course]
+        busy_id = self.drive.add(cloud.folder_id, "busy.pdf", "application/pdf", b"cloud", 5000)
+        path = self.course / "busy.pdf"
+        path.write_bytes(b"old")
+        os.utime(path, (10, 10))
+        original = self.drive.download
+        def download(*args):
+            original(*args)
+            if args[0] == busy_id:
+                path.write_bytes(b"recent")
+        with quiet(), mock.patch.object(self.drive, "download", side_effect=download), \
+                self.assertRaises(drive_sync.DriveError):
+            cloud.pull(self.course)
+        self.assertEqual(path.read_bytes(), b"recent")
+
+    def test_same_second_different_materials_do_not_overwrite_either_copy(self):
+        cloud = self.cli._drive_courses[self.course]
+        item = self.drive.add(cloud.folder_id, "same.pdf", "application/pdf", b"abc", 5000)
+        path = self.course / "same.pdf"
+        path.write_bytes(b"xyz")
+        os.utime(path, (5000, 5000))
+        with quiet():
+            cloud.pull(self.course)
+            with self.assertRaises(drive_sync.DriveError):
+                cloud.push(self.course)
+        self.assertEqual(path.read_bytes(), b"xyz")
+        self.assertEqual(self.drive.data[item], b"abc")
+
+    def test_both_respects_disabled_media_and_skips_caches(self):
+        cloud = self.cli._drive_courses[self.course]
+        self.drive.add(cloud.folder_id, "movie.mp4", "video/mp4", b"movie")
+        self.drive.add(cloud.folder_id, "notes.pdf", "application/pdf", b"notes")
+        cache = self.drive.create_folder(cloud.folder_id, ".media-cache")
+        self.drive.add(cache, "extra.pdf", "application/pdf", b"extra")
+        self.args.skip_youtube = self.args.skip_cool_videos = True
+        with quiet():
+            self.cli._download_prepare(self.args)(self.course)
+        self.assertTrue((self.course / "notes.pdf").is_file())
+        self.assertFalse((self.course / "movie.mp4").exists())
+        self.assertFalse((self.course / ".media-cache").exists())
+
+    def test_remote_newer_copy_restored_and_not_reuploaded(self):
+        cloud = self.cli._drive_courses[self.course]
+        target = self.course / "notes.pdf"
+        target.write_bytes(b"old")
+        os.utime(target, (100, 100))
+        self.drive.add(cloud.folder_id, "notes.pdf", "application/pdf", b"new", 5000)
+        with quiet(), mock.patch.object(self.drive, "upload", wraps=self.drive.upload) as upload:
+            self.cli._download_prepare(self.args)(self.course)
+            self.assertEqual(target.read_bytes(), b"new")
+            self.assertEqual(self.cli._finish_drive(self.course, [], self.args), 0)
+            upload.assert_not_called()
+
+    def test_partial_listing_failure_does_not_push_stale_data(self):
+        broken = mock.Mock(pull=mock.Mock(side_effect=OSError("network")))
+        self.cli._drive_courses[self.course] = broken
+        with quiet():
+            self.cli._download_prepare(self.args)(self.course)
+            self.assertEqual(self.cli._finish_drive(self.course, [], self.args), 1)
+        broken.push.assert_not_called()
 
     def test_import_reads_the_other_computers_record_first(self) -> None:
         seen = []
