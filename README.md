@@ -85,6 +85,10 @@ gcm_material/
 
 ## 常用指令
 
+從 1.2.2 起，每次執行 `get-class-material` 都會在檢查相依套件和登入前先向 PyPI 查詢新版。一般安裝看到更新提示時按 Enter，程式會安裝新版、確認版本，再用原本的參數重新啟動。輸入 `n` 可略過，非互動模式不會自動安裝主程式。
+
+連不上 PyPI 時會參考上次成功查詢的結果。若啟動或下載失敗，程式會再查一次，同一次執行不會重複詢問相同版本。查詢 `--help` 或 `--version` 時不會檢查更新。
+
 | 要做什麼 | 指令 |
 | --- | --- |
 | 只下載附件、頁面與公告 | `get-class-material --skip-youtube --skip-cool-videos` |
@@ -138,6 +142,7 @@ gcm_material/
 | 找不到 `python` 或版本太舊 | 安裝 Python 3.11 以上並重開終端機。macOS 用 `python3 --version` 確認。 |
 | 已安裝套件，但找不到 `get-class-material` | Windows 可用 `python -m ntu_cool_materials pick` 啟動，macOS 請改用 `python3`。 |
 | NTU COOL 登入已過期 | 執行 `get-class-material --refresh-session`，在瀏覽器完成登入。 |
+| Windows 重新登入時顯示 `spawn UNKNOWN` | Chromium 無法啟動時，工具會依序嘗試 Google Chrome 和 Microsoft Edge。各瀏覽器使用獨立的登入資料夾，首次切換時請重新登入。若三者都失敗，請確認 Chrome 或 Edge 已安裝且可執行，再執行 `get-class-material --refresh-session`。 |
 | 缺少 Chromium、FFmpeg 或 Node.js | 執行 `ntu-cool-materials doctor --fix`。若指令找不到，可改用 `python -m ntu_cool_materials doctor --fix`（macOS 用 `python3`）。 |
 | Windows 顯示「應用程式控制原則已封鎖此檔案」（WinError 4551） | 若被封鎖的是 `get-class-material.exe`，表示還在用 1.2.1 之前的版本：先執行 `python -m pip install --upgrade get-class-material`，再重新執行 `get-class-material`；仍無法啟動時改用 `python -m ntu_cool_materials pick`。若被封鎖的是 Chromium，可安裝 [Google Chrome](https://www.google.com/chrome/) 作為登入備援。 |
 | Windows 找不到 `winget` | 從 Microsoft Store 安裝 **App Installer**，或手動安裝 [FFmpeg](https://www.gyan.dev/ffmpeg/builds/) 和 [Node.js](https://nodejs.org/)。裝完請重開 PowerShell。 |

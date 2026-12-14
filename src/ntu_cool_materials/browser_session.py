@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,25 +20,36 @@ _BLOCKED_BY_APP_CONTROL = "exitCode=3236495362"
 
 
 def launch_persistent_context(playwright, profile_dir: Path, **kwargs):
-    """Launch Playwright's Chromium, falling back to installed Google Chrome when Windows blocks it."""
+    """Keep each browser's persistent login in a separate sandboxed profile."""
     kwargs["chromium_sandbox"] = True
+    launch = playwright.chromium.launch_persistent_context
     try:
-        return playwright.chromium.launch_persistent_context(user_data_dir=str(profile_dir), **kwargs)
+        return launch(user_data_dir=str(profile_dir), **kwargs)
     except Exception as exc:
-        if _BLOCKED_BY_APP_CONTROL not in str(exc):
+        # A failed Windows spawn has no process exit code. UNKNOWN alone
+        # doesn't identify a specific Windows policy or other OS cause.
+        message = str(exc)
+        reason = message.partition("\n")[0].strip()
+        if _BLOCKED_BY_APP_CONTROL in message:
+            reason = _BLOCKED_BY_APP_CONTROL
+        elif sys.platform != "win32" or not reason.endswith("spawn UNKNOWN"):
             raise
-    print(t("Chromium 被 Windows 應用程式控制原則封鎖,改用 Google Chrome…",
-            "Chromium is blocked by Windows Application Control; using Google Chrome instead…"))
-    try:
-        # Own profile dir: a Playwright-Chromium profile isn't guaranteed to open in branded Chrome.
-        return playwright.chromium.launch_persistent_context(
-            user_data_dir=str(profile_dir.with_name(profile_dir.name + "_chrome")), channel="chrome", **kwargs)
-    except Exception as exc:
-        raise RuntimeError(t(
-            f"Chromium 被 Windows 應用程式控制原則封鎖,也無法啟動 Google Chrome。請安裝 Chrome: https://www.google.com/chrome/ ({exc})",
-            f"Chromium is blocked by Windows Application Control and Google Chrome could not start. Install Chrome: https://www.google.com/chrome/ ({exc})",
-        )) from exc
 
+    failures = [f"Chromium: {reason}"]
+    for channel, name in (("chrome", "Google Chrome"), ("msedge", "Microsoft Edge")):
+        print(t(f"瀏覽器啟動失敗 ({failures[-1]}),改用 {name}…",
+                f"Browser launch failed ({failures[-1]}). Trying {name}…"))
+        profile = profile_dir.with_name(f"{profile_dir.name}_{channel}")
+        try:
+            return launch(user_data_dir=str(profile), channel=channel, **kwargs)
+        except Exception as exc:
+            detail = str(exc).partition("\n")[0].strip() or type(exc).__name__
+            failures.append(f"{name}: {detail}")
+
+    raise BrowserSessionError(t(
+        "請確認 Google Chrome 或 Microsoft Edge 已安裝且允許執行。",
+        "Check that Google Chrome or Microsoft Edge is installed and allowed to run.",
+    ) + "\n" + "\n".join(failures))
 
 
 class BrowserSessionError(RuntimeError):

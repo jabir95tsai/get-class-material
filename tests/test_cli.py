@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import io
 import os
+import sys
 import tempfile
 import unittest
 import unittest.mock
@@ -160,7 +161,6 @@ class PickGeminiNotebookBatchTests(unittest.TestCase):
 
         with mock.patch.object(cli, "ensure_ready", return_value=True), \
                 mock.patch("ntu_cool_materials.ntu_credentials.offer_credentials"), \
-                mock.patch.object(cli, "check_for_update", return_value=None), \
                 mock.patch.object(cli, "auto_update_dependencies"), \
                 mock.patch.object(cli, "CanvasSessionClient", return_value=client), \
                 mock.patch.object(cli, "read_headers_file", return_value={}), \
@@ -212,7 +212,7 @@ class ForceUtf8StreamsTests(unittest.TestCase):
         # Starting from cp1252 mirrors what GitHub's Windows runner gives us.
         fake_stdout = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
         fake_stderr = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
-        with mock.patch.object(cli.sys, "stdout", fake_stdout), mock.patch.object(cli.sys, "stderr", fake_stderr):
+        with mock.patch.object(sys, "stdout", fake_stdout), mock.patch.object(sys, "stderr", fake_stderr):
             cli._force_utf8_streams()
             self.assertEqual(fake_stdout.encoding.lower().replace("-", ""), "utf8")
             self.assertEqual(fake_stderr.encoding.lower().replace("-", ""), "utf8")
@@ -221,10 +221,10 @@ class ForceUtf8StreamsTests(unittest.TestCase):
         # The exact regression we're guarding: 'charmap' codec can't encode '✓'.
         buf = io.BytesIO()
         fake_stdout = io.TextIOWrapper(buf, encoding="cp1252")
-        with mock.patch.object(cli.sys, "stdout", fake_stdout):
+        with mock.patch.object(sys, "stdout", fake_stdout):
             cli._force_utf8_streams()
-            cli.sys.stdout.write("✓ ready\n")
-            cli.sys.stdout.flush()
+            sys.stdout.write("✓ ready\n")
+            sys.stdout.flush()
         self.assertIn("✓ ready", buf.getvalue().decode("utf-8"))
 
     def test_handles_streams_without_reconfigure(self) -> None:
@@ -234,8 +234,8 @@ class ForceUtf8StreamsTests(unittest.TestCase):
         class NoReconfigure:
             encoding = "ascii"
         with (
-            mock.patch.object(cli.sys, "stdout", NoReconfigure()),
-            mock.patch.object(cli.sys, "stderr", NoReconfigure()),
+            mock.patch.object(sys, "stdout", NoReconfigure()),
+            mock.patch.object(sys, "stderr", NoReconfigure()),
         ):
             cli._force_utf8_streams()  # should not raise
 
@@ -246,8 +246,8 @@ class ForceUtf8StreamsTests(unittest.TestCase):
             def reconfigure(self, **kwargs):
                 raise OSError("pipe closed")
         with (
-            mock.patch.object(cli.sys, "stdout", RaisingStream()),
-            mock.patch.object(cli.sys, "stderr", RaisingStream()),
+            mock.patch.object(sys, "stdout", RaisingStream()),
+            mock.patch.object(sys, "stderr", RaisingStream()),
         ):
             cli._force_utf8_streams()  # should not raise
 

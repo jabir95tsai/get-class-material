@@ -9,9 +9,9 @@ import sysconfig
 from setuptools import setup
 
 COMMANDS = {
-    "get-class-material": "ntu_cool_materials.cli:pick_main",
-    "ntu-cool-gcm": "ntu_cool_materials.cli:pick_main",
-    "ntu-cool-materials": "ntu_cool_materials.cli:main",
+    "get-class-material": "ntu_cool_materials.startup:pick_main",
+    "ntu-cool-gcm": "ntu_cool_materials.startup:pick_main",
+    "ntu-cool-materials": "ntu_cool_materials.startup:main",
     "ntu-cool-session": "ntu_cool_materials.browser_session:main",
     "ntu-cool-video": "ntu_cool_materials.cool_video:main",
     "youtube-cookies": "ntu_cool_materials.youtube_cookies:main",

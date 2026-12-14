@@ -1,6 +1,6 @@
 #!python
 import sys
 
-from ntu_cool_materials.cli import pick_main
+from ntu_cool_materials.startup import pick_main
 
 sys.exit(pick_main())

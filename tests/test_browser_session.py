@@ -3,7 +3,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from ntu_cool_materials.browser_session import _cookie_header, _looks_like_login, refresh_headers_file
 from ntu_cool_materials.session_client import CanvasSessionClient, read_headers_file
@@ -63,6 +63,62 @@ if __name__ == "__main__":
 
 
 class ChromeFallbackTests(unittest.TestCase):
+    @patch("sys.platform", "win32")
+    def test_spawn_unknown_uses_edge_if_chrome_missing(self):
+        from ntu_cool_materials.browser_session import launch_persistent_context
+
+        pw = Mock()
+        launch = pw.chromium.launch_persistent_context
+        launch.side_effect = [
+            Exception("BrowserType.launch_persistent_context: spawn UNKNOWN\nCall log:\n - <launching> chrome.exe"),
+            Exception("Chromium distribution 'chrome' is not found"),
+            "edge context",
+        ]
+        with patch("builtins.print"):
+            result = launch_persistent_context(pw, Path("p/profile"), headless=False, accept_downloads=False)
+        self.assertEqual(result, "edge context")
+        for call, channel in zip(launch.call_args_list[1:], ["chrome", "msedge"], strict=True):
+            self.assertEqual(call.kwargs["channel"], channel)
+            self.assertEqual(Path(call.kwargs["user_data_dir"]), Path("p/profile_" + channel))
+            self.assertTrue(call.kwargs["chromium_sandbox"])
+            self.assertFalse(call.kwargs["headless"])
+            self.assertFalse(call.kwargs["accept_downloads"])
+
+    @patch("sys.platform", "win32")
+    def test_launch_failure_reports_each_cause_without_call_logs(self):
+        from ntu_cool_materials.browser_session import BrowserSessionError, launch_persistent_context
+
+        pw = Mock()
+        pw.chromium.launch_persistent_context.side_effect = [
+            Exception(reason + "\nCall log:\n - <launching> ...")
+            for reason in ["spawn UNKNOWN", "chrome missing", "edge missing"]
+        ]
+        with patch("builtins.print"), self.assertRaises(BrowserSessionError) as error:
+            launch_persistent_context(pw, Path("profile"))
+        for reason in ["spawn UNKNOWN", "chrome missing", "edge missing"]:
+            self.assertIn(reason, str(error.exception))
+        self.assertNotIn("Call log", str(error.exception))
+
+    def test_failed_relogin_does_not_repeat_original_401(self):
+        from argparse import Namespace
+        from io import StringIO
+        from ntu_cool_materials import cli
+
+        with tempfile.TemporaryDirectory() as temp, patch.object(cli, "auto_update_dependencies"), \
+                patch.object(cli, "ensure_ready"), \
+                patch("ntu_cool_materials.ntu_credentials.offer_credentials"), \
+                patch.object(cli, "CanvasSessionClient") as client, patch.object(cli, "read_headers_file"), \
+                patch.object(cli, "open_browser_session", side_effect=RuntimeError("spawn UNKNOWN")), \
+                patch("sys.stdout", new_callable=StringIO) as output:
+            headers = Path(temp) / "headers"
+            headers.touch()
+            args = Namespace(headers_file=headers, youtube_cookies="yt", profile_dir=temp, lang=cli.get_lang(),
+                             storage="local", refresh_session=False, state="active")
+            client.return_value.list_courses.side_effect = cli.CanvasAPIError("HTTP 401", status_code=401)
+            self.assertEqual(cli._cmd_pick(cli.DEFAULT_BASE_URL, args), 1)
+            self.assertIn("spawn UNKNOWN", output.getvalue())
+            self.assertNotIn("HTTP 401", output.getvalue())
+
     def test_blocked_chromium_falls_back_to_chrome_with_own_profile(self) -> None:
         from unittest import mock
         from ntu_cool_materials.browser_session import launch_persistent_context

@@ -82,7 +82,7 @@ def check_for_update(
     cached_latest = cache.get("latest")
     fresh = (
         isinstance(last_check, (int, float))
-        and (now - last_check) < interval_sec
+        and 0 <= now - last_check < interval_sec
         and bool(cached_latest)
     )
 

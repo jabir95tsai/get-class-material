@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import argparse
 import os
-import sys
-import threading
 from pathlib import Path
 from typing import Any
 
@@ -24,38 +22,10 @@ from .session_client import AUTH_EXPIRED, DEFAULT_BASE_URL, CanvasSessionClient,
 from .session_paths import secrets_dir as _secrets_dir
 from .spinner import spinner
 from .storage import ManifestStore
-from .update_check import auto_update_dependencies, check_for_update, offer_self_update
+from .update_check import auto_update_dependencies
+from .startup import _force_utf8_streams, pick_main as pick_main
 from .sync import SyncStats, sync_course_materials
 from . import console
-
-
-def _force_utf8_streams() -> None:
-    """Reconfigure stdout/stderr to UTF-8 so CJK + box-drawing glyphs don't
-    blow up on Windows consoles defaulting to cp1252/cp950.
-
-    Symptom we're fixing: `print("✓ ...")` raises
-    `UnicodeEncodeError: 'charmap' codec can't encode character '\\u2713'`
-    on Windows when the console codec is anything other than UTF-8. The
-    doctor output, status emojis, and CJK course names all hit this.
-
-    `errors="replace"` keeps us safe if the underlying terminal still
-    can't render some glyph — at worst the user sees `?` instead of `✓`,
-    which is far better than crashing the whole CLI mid-status-update.
-
-    Captured streams and other replacements for stdout or stderr can lack
-    reconfigure even on supported Python versions.
-    """
-    for stream_name in ("stdout", "stderr"):
-        stream = getattr(sys, stream_name, None)
-        reconfigure = getattr(stream, "reconfigure", None)
-        if reconfigure is None:
-            continue
-        try:
-            reconfigure(encoding="utf-8", errors="replace")
-        except (ValueError, OSError):
-            # ValueError: stream not seekable / already detached
-            # OSError: pipe closed in unusual launch contexts (Windows service)
-            pass
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -63,7 +33,6 @@ def main(argv: list[str] | None = None) -> int:
     console.ensure_ca_bundle()
     parser = _build_parser()
     args = parser.parse_args(argv)
-    args.relaunch_argv = list(sys.argv[1:] if argv is None else argv)  # to rerun after a self-update
 
     if not getattr(args, "command", None):
         parser.print_help()
@@ -633,20 +602,6 @@ def _cmd_pick(base_url: str, args: argparse.Namespace) -> int:
     headers_path = Path(args.headers_file)
     youtube_cookies = Path(args.youtube_cookies)
 
-    # Overlap the package update lookup with setup, then briefly wait for the result.
-    _update_result: dict[str, str | None] = {}
-
-    def _bg_update_check() -> None:
-        try:
-            _update_result["latest"] = check_for_update(
-                _version_string(), cache_path=_secrets_dir() / "update_check.json",
-            )
-        except Exception:
-            pass
-
-    _update_thread = threading.Thread(target=_bg_update_check, daemon=True)
-    _update_thread.start()
-
     # Before ensure_ready: it imports Playwright, which must not be upgraded under it.
     auto_update_dependencies(_secrets_dir())
     if not ensure_ready(headers_path=headers_path, youtube_cookies_path=youtube_cookies,
@@ -657,19 +612,6 @@ def _cmd_pick(base_url: str, args: argparse.Namespace) -> int:
         from .drive_sync import saved_storage
         if saved_storage() is None:
             _set_storage(_ask_storage(), args.out)
-
-    _update_thread.join(timeout=2.0)
-    _newer = _update_result.get("latest")
-    if _newer:
-        rerun_code = offer_self_update(_newer, getattr(args, "relaunch_argv", ["pick"]))
-        if rerun_code is not None:
-            return rerun_code
-        print(t(
-            f"\n💡 有新版本 {_newer}(你目前 {_version_string()})。"
-            f"更新指令: {console.pip_install_hint('get-class-material')}\n",
-            f"\n💡 Update available: {_newer} (you have {_version_string()}). "
-            f"Run: {console.pip_install_hint('get-class-material')}\n",
-        ))
 
     if origin(base_url) == origin(DEFAULT_BASE_URL):
         from .ntu_credentials import offer_credentials
@@ -754,7 +696,7 @@ def _cmd_pick(base_url: str, args: argparse.Namespace) -> int:
             return 1
         client = CanvasSessionClient(base_url=base_url, headers=read_headers_file(headers_path, base_url=base_url))
 
-    def _list_courses_with_auto_refresh(enrollment_state: str) -> list[dict[str, Any]]:
+    def _list_courses_with_auto_refresh(enrollment_state: str) -> list[dict[str, Any]] | None:
         """Retry a 401 once after a successful login if no browser is already open."""
         nonlocal client
         loading = t("讀取課程清單中…", "Loading your courses…")
@@ -769,13 +711,16 @@ def _cmd_pick(base_url: str, args: argparse.Namespace) -> int:
                 "Login expired; opening browser to re-authenticate...",
             ))
             if not _open_login_browser():
-                raise
+                # The login error was already reported. The original 401 is stale.
+                return None
             client = CanvasSessionClient(base_url=base_url, headers=read_headers_file(headers_path, base_url=base_url))
             with spinner(loading):
                 return client.list_courses(enrollment_state=enrollment_state)
 
     try:
         courses = _list_courses_with_auto_refresh(args.state)
+        if courses is None:
+            return 1
     except CanvasAPIError as exc:
         if browser is not None:
             browser.close()
@@ -1149,21 +1094,6 @@ def _cmd_pick(base_url: str, args: argparse.Namespace) -> int:
     finally:
         if browser is not None:
             browser.close()
-
-
-def pick_main(argv: list[str] | None = None) -> int:
-    """Console-script alias: behaves like `ntu-cool-materials pick`.
-
-    When called from the `get-class-material` (or legacy `ntu-cool-gcm`) entry point, argv is None and we forward
-    sys.argv[1:] so flags like `--help` and `--refresh-session` pass through.
-    """
-    forwarded = list(sys.argv[1:]) if argv is None else list(argv)
-    # `--version`/`-V` would otherwise be forwarded into the `pick` subparser,
-    # which doesn't define it. Handle it here so `get-class-material -V` works.
-    if any(arg in ("--version", "-V") for arg in forwarded):
-        print(f"get-class-material {_version_string()}")
-        return 0
-    return main(["pick", *forwarded])
 
 
 def _cmd_download_course(base_url: str, args: argparse.Namespace) -> int:

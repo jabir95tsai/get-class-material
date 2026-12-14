@@ -593,7 +593,6 @@ class PipelineTests(unittest.TestCase):
         for replies, plans, expected in [(["1", "q"], [failed], 1),
                                          (["1", "a", "q"], [failed, success], 0)]:
             with patch.object(cli, "ensure_ready", return_value=True), \
-                 patch.object(cli, "check_for_update", return_value=None), \
                  patch.object(cli, "auto_update_dependencies"), \
                  patch.object(cli, "CanvasSessionClient", return_value=self.client), \
                  patch.object(cli, "download_course", side_effect=plans) as download, \
@@ -618,7 +617,6 @@ class PipelineTests(unittest.TestCase):
                 "pick", "--headers-file", str(headers), "--out", str(self.root),
                 "--keep-terminal", *flag])
             with patch.object(cli, "ensure_ready", return_value=True), \
-                 patch.object(cli, "check_for_update", return_value=None), \
                  patch.object(cli, "auto_update_dependencies"), \
                  patch.object(cli, "CanvasSessionClient", return_value=self.client), \
                  patch.object(cli, "download_course", return_value=plan), \
