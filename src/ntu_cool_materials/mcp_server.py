@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 import sys
 import threading
 from collections import deque
+from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -64,6 +66,7 @@ class _Batch(threading.Thread):
                 text=True, encoding="utf-8", errors="replace",
                 env={**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"},
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                start_new_session=True,  # its own process group on POSIX, for _kill_tree; ignored on Windows
             )
         # A separate reader: a browser or ffmpeg left behind can hold the pipe open after the download exits.
         reader = threading.Thread(target=_read, args=(process, course.output), daemon=True)
@@ -78,8 +81,18 @@ class _Batch(threading.Thread):
         with self.lock:
             self.stopped = True
             if self.process is not None and self.process.poll() is None:
-                self.process.terminate()
+                _kill_tree(self.process)
         self.join(timeout=10)
+
+
+def _kill_tree(process: subprocess.Popen[str]) -> None:
+    """Also end yt-dlp, ffmpeg and the browser, which would otherwise keep writing the course's files."""
+    if sys.platform == "win32":
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
+    else:
+        with suppress(ProcessLookupError, PermissionError):  # it ended just now; macOS reports EPERM
+            os.killpg(process.pid, signal.SIGKILL)
 
 
 def _read(process: subprocess.Popen[str], output: deque[str]) -> None:

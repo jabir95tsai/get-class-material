@@ -137,6 +137,25 @@ class ToolTests(unittest.TestCase):
         mcp_server.stop_downloads()
         self.assertEqual(["failed", "failed"], [c["status"] for c in mcp_server.download_status()["courses"]])
 
+    def test_stopping_also_ends_the_tools_a_download_started(self) -> None:
+        # Like yt-dlp or ffmpeg: a child of the download that would otherwise keep writing the same files.
+        beat = self.release.with_name("beat")
+        child = "import sys, time\nwhile True:\n    open(sys.argv[1], 'a').write('.')\n    time.sleep(0.02)"
+        parent = "import subprocess, sys; subprocess.run([sys.executable, '-c', sys.argv[1], sys.argv[2]])"
+        self.enterContext(mock.patch.object(
+            mcp_server, "CLI", [sys.executable, "-c", parent, child, str(beat)]))
+        mcp_server.download_courses([1])
+        for _ in range(500):
+            if beat.exists():
+                break
+            time.sleep(0.02)
+        self.assertTrue(beat.exists())
+        mcp_server.stop_downloads()
+        time.sleep(0.2)
+        size = beat.stat().st_size
+        time.sleep(0.5)
+        self.assertEqual(size, beat.stat().st_size)
+
 
 @unittest.skipUnless(HAS_MCP, "requires the mcp extra")
 class StdioTests(unittest.IsolatedAsyncioTestCase):
