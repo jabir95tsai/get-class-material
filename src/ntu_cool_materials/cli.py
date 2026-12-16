@@ -1185,18 +1185,23 @@ def _download_root(args: argparse.Namespace) -> Path:
     return _resolve_output_dir(args.out)
 
 
-def _drive_course_for(course_dir: Path):
-    from .drive_sync import DriveCourse, connect
+def _connect_drive(args: argparse.Namespace):
+    from .drive_sync import connect
+    return connect(allow_sign_in=getattr(args, "headless", False) is not True)
+
+
+def _drive_course_for(course_dir: Path, args: argparse.Namespace):
+    from .drive_sync import DriveCourse
     if course_dir not in _drive_courses:
-        _drive_courses[course_dir] = DriveCourse.open(connect(), course_dir.name)
+        _drive_courses[course_dir] = DriveCourse.open(_connect_drive(args), course_dir.name)
     return _drive_courses[course_dir]
 
 
-def _prepare_cloud_course(course_dir: Path, index: bool = True) -> dict[str, tuple[int, str | None]] | None:
+def _prepare_cloud_course(course_dir: Path, args: argparse.Namespace) -> dict[str, tuple[int, str | None]] | None:
     """Cloud-only download: bring down the download record and announcements; the rest stays in Drive."""
     from .drive_sync import DriveError
     try:
-        return _pull_bookkeeping(course_dir, index)
+        return _pull_bookkeeping(course_dir, args)
     except DriveError:
         raise
     except Exception as exc:
@@ -1212,11 +1217,11 @@ def _bookkeeping(relative: str, _item) -> bool:
     return relative == "announcements/" or ("/" not in relative and relative.startswith("."))
 
 
-def _pull_bookkeeping(course_dir: Path, index: bool = True) -> dict[str, tuple[int, str | None]] | None:
-    course = _drive_course_for(course_dir)
+def _pull_bookkeeping(course_dir: Path, args: argparse.Namespace) -> dict[str, tuple[int, str | None]] | None:
+    course = _drive_course_for(course_dir, args)
     print(t("正在從 Google 雲端硬碟讀取下載紀錄…", "Reading the download record from Google Drive…"), flush=True)
     course.pull(course_dir, include=_bookkeeping)
-    return course.remote_files() if index else None
+    return course.remote_files()
 
 
 def _prepare_both_course(course_dir: Path, args: argparse.Namespace) -> None:
@@ -1241,7 +1246,7 @@ def _prepare_both_course(course_dir: Path, args: argparse.Namespace) -> None:
     try:
         excluded = local_only(course_dir)
         print(t("正在從 Google 雲端硬碟補齊教材…", "Restoring materials from Google Drive…"), flush=True)
-        _drive_course_for(course_dir).pull(course_dir, include=include)
+        _drive_course_for(course_dir, args).pull(course_dir, include=include)
     except Exception as exc:
         # If the listing was incomplete, do not publish a potentially stale local manifest.
         args.drive_pull_failed = True
@@ -1255,7 +1260,9 @@ def _download_prepare(args: argparse.Namespace):
     storage = _storage(args)
     if storage == "both":
         return lambda course_dir: _prepare_both_course(course_dir, args)
-    return _prepare_cloud_course if storage == "drive" else None
+    if storage == "drive":
+        return lambda course_dir: _prepare_cloud_course(course_dir, args)
+    return None
 
 
 def _finish_drive(course_dir: Path, retired: list[tuple[Path, Path]], args: argparse.Namespace) -> int:
@@ -1268,7 +1275,7 @@ def _finish_drive(course_dir: Path, retired: list[tuple[Path, Path]], args: argp
     from .drive_sync import mark_uploaded
     print(t("正在同步到 Google 雲端硬碟…", "Syncing to Google Drive…"), flush=True)
     try:
-        course = _drive_course_for(course_dir)
+        course = _drive_course_for(course_dir, args)
         root = course_dir.resolve()
         course.move([(old.resolve().relative_to(root).as_posix(), new.resolve().relative_to(root).as_posix())
                      for old, new in retired])
@@ -1401,11 +1408,11 @@ def _cmd_gemini_notebook(course_dir: Path | None, args: argparse.Namespace, *, g
         drive = _drive_courses.get(course_dir) if storage == "drive" and not getattr(args, "course_dir", None) else None
         return _run_gemini_notebook(course_dir, args, guided=guided, drive=drive)
 
-    from .drive_sync import connect, course_folders, DriveCourse
+    from .drive_sync import course_folders, DriveCourse
     drive = _drive_courses.get(course_dir)
     try:
         if drive is None:
-            client = connect()
+            client = _connect_drive(args)
             folder_id = course_folders(client).get(course_dir.name)
             if folder_id:
                 drive = DriveCourse(client, folder_id)

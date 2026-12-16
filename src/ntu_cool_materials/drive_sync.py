@@ -182,7 +182,7 @@ def token_file() -> Path:
     return secrets_dir() / "google_drive_token.json"
 
 
-def connect() -> Drive:
+def connect(*, allow_sign_in: bool = True) -> Drive:
     """Sign in (browser on first use, saved token afterwards) and return a Drive handle."""
     if not drive_available():
         raise DriveError(t("尚未安裝 Google 雲端硬碟功能，請執行：\n", "Google Drive support isn't installed. Run:\n")
@@ -206,6 +206,10 @@ def connect() -> Drive:
             raise DriveError(t(
                 f"這個版本沒有附 Google 登入設定。請把「電腦版應用程式」OAuth 用戶端 JSON 存到：{custom}",
                 f"This build ships no Google sign-in client. Save a 'Desktop app' OAuth client JSON at: {custom}"))
+        if not allow_sign_in:
+            raise DriveError(t("Google 雲端硬碟需要重新登入。請在終端機執行 get-class-material 下載一門課，並在瀏覽器完成登入。",
+                               "Google Drive needs a new sign-in. Run get-class-material in a terminal, download a course "
+                               "and sign in in the browser."))
         creds = _sign_in(InstalledAppFlow.from_client_secrets_file(str(client_file()), SCOPES))
         atomic_write_text(token, creds.to_json())
     return Drive(build("drive", "v3", credentials=creds, cache_discovery=False))

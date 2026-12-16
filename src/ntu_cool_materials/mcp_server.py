@@ -6,10 +6,10 @@ import signal
 import subprocess
 import sys
 import threading
-from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass, field
-from typing import Any
+from pathlib import Path
+from typing import Any, BinaryIO
 
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -18,10 +18,14 @@ from .canvas_errors import CanvasAPIError, SessionExpiredError
 from .http_io import DownloadError
 from .session_client import DEFAULT_BASE_URL, CanvasSessionClient, read_headers_file
 from .session_paths import secrets_dir
+from .storage import lock_file
 
 # -P: the client may start us in any project folder, whose files must not shadow our imports.
 CLI = [sys.executable, "-P", "-m", "ntu_cool_materials"]
 STATUS_WAIT_SEC = 10
+LOG_LINES = 40
+# One place for every AI app on this computer: each starts its own server, but they share the login and materials.
+LOCK_FILE = Path.home() / ".ntu-cool-gcm" / "mcp_download.lock"
 LOGIN_HINT = ("NTU COOL login is missing or expired. Ask the user to run this in their own terminal and sign in "
               "there, then try again: ntu-cool-materials courses --refresh-session")
 
@@ -32,29 +36,37 @@ server = MCPServer("ntu-cool-materials")
 class _Course:
     course_id: int
     status: str = "queued"
-    output: deque[str] = field(default_factory=lambda: deque(maxlen=40))
+    output: list[str] = field(default_factory=list)
+
+    def log(self) -> str:
+        """The end of the output, plus every failed item (marked ✗) from before it."""
+        lines = list(self.output)
+        earlier = dict.fromkeys(line for line in lines[:-LOG_LINES] if line.lstrip().startswith("✗"))
+        return "".join([*earlier, *lines[-LOG_LINES:]])
 
 
 class _Batch(threading.Thread):
     """Downloads courses one after another, because runs share a browser profile."""
 
-    def __init__(self, course_ids: list[int], include_videos: bool) -> None:
+    def __init__(self, course_ids: list[int], include_videos: bool, guard: BinaryIO) -> None:
         super().__init__(daemon=True)
         self.courses = [_Course(course_id) for course_id in dict.fromkeys(course_ids)]
         self.flags = [] if include_videos else ["--skip-youtube", "--skip-cool-videos"]
         self.process: subprocess.Popen[str] | None = None
         self.stopped = False
+        self.guard = guard
         self.lock = threading.Lock()
 
     def run(self) -> None:
-        for course in self.courses:
-            course.status = "running"
-            try:
-                succeeded = self._download(course)
-            except Exception as exc:  # one course must not leave the rest queued forever
-                course.output.append(f"{type(exc).__name__}: {exc}\n")
-                succeeded = False
-            course.status = "completed" if succeeded else "failed"
+        with self.guard:
+            for course in self.courses:
+                course.status = "running"
+                try:
+                    succeeded = self._download(course)
+                except Exception as exc:  # one course must not leave the rest queued forever
+                    course.output.append(f"{type(exc).__name__}: {exc}\n")
+                    succeeded = False
+                course.status = "completed" if succeeded else "failed"
 
     def _download(self, course: _Course) -> bool:
         with self.lock:
@@ -95,14 +107,14 @@ def _kill_tree(process: subprocess.Popen[str]) -> None:
             os.killpg(process.pid, signal.SIGKILL)
 
 
-def _read(process: subprocess.Popen[str], output: deque[str]) -> None:
+def _read(process: subprocess.Popen[str], output: list[str]) -> None:
     assert process.stdout is not None
     with process.stdout as stream:
-        output.extend(stream)
+        for line in stream:
+            output.append(line)
 
 
 _batch: _Batch | None = None
-_batch_lock = threading.Lock()
 
 
 def _active_courses() -> list[dict[str, Any]]:
@@ -140,20 +152,23 @@ def download_courses(course_ids: list[int], include_videos: bool = False) -> dic
     if not course_ids:
         raise ToolError("Pass at least one course id from list_courses.")
     _active_courses()
-    with _batch_lock:
-        if _batch is not None and _batch.is_alive():
-            raise ToolError("Earlier courses are still downloading. Wait until download_status says they ended.")
-        _batch = _Batch(course_ids, include_videos)
-        _batch.start()
-        return {"status": "running", "course_ids": [course.course_id for course in _batch.courses]}
+    LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        guard = lock_file(LOCK_FILE)
+    except BlockingIOError:
+        raise ToolError("Courses are still downloading, started here or by another AI app on this computer. "
+                        "Try again after they end.") from None
+    batch = _batch = _Batch(course_ids, include_videos, guard)
+    batch.start()
+    return {"status": "running", "course_ids": [course.course_id for course in batch.courses]}
 
 
 @server.tool()
 def download_status() -> dict[str, Any]:
     """Report the latest downloads: none, running, completed or failed, and the same for each course.
 
-    Each course has the end of its log, which names the folder, the counts and every failed item. "failed" can mean
-    that only some items failed and the rest were saved. While downloads run, this waits a few seconds before
+    Each course has the end of its log plus every failed item. The log names the folder and the counts. "failed"
+    can mean that only some items failed and the rest were saved. While downloads run, this waits a few seconds before
     answering, so it is safe to repeat.
     """
     batch = _batch
@@ -165,7 +180,7 @@ def download_status() -> dict[str, Any]:
     else:
         status = "completed" if all(course.status == "completed" for course in batch.courses) else "failed"
     return {"status": status, "courses": [
-        {"course_id": course.course_id, "status": course.status, "output": "".join(list(course.output))}
+        {"course_id": course.course_id, "status": course.status, "output": course.log()}
         for course in batch.courses]}
 
 

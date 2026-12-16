@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -46,6 +47,8 @@ class ToolTests(unittest.TestCase):
         self.enterContext(mock.patch.object(mcp_server, "_batch", None))
         self.enterContext(mock.patch.object(mcp_server, "STATUS_WAIT_SEC", 0.05))
         self.release = Path(self.enterContext(tempfile.TemporaryDirectory())) / "release"
+        self.lock_file = self.release.with_name("state") / "mcp.lock"
+        self.enterContext(mock.patch.object(mcp_server, "LOCK_FILE", self.lock_file))
         self.enterContext(mock.patch.object(
             mcp_server, "CLI", [sys.executable, "-c", FAKE_CLI, str(self.release)]))
         self.addCleanup(mcp_server.stop_downloads)
@@ -117,6 +120,34 @@ class ToolTests(unittest.TestCase):
         mcp_server.download_courses([1])
         self.client.list_courses.side_effect = SessionExpiredError("401")
         self.assertIn("courses --refresh-session", self.finish(1)["courses"][0]["output"])
+
+    def test_another_mcp_server_cannot_download_at_the_same_time(self) -> None:
+        # Claude Code and Claude Desktop each start their own server.
+        hold = ("import sys; from pathlib import Path; from ntu_cool_materials.storage import lock_file\n"
+                "guard = lock_file(Path(sys.argv[1])); print('held', flush=True); sys.stdin.read()")
+        self.lock_file.parent.mkdir()
+        other = subprocess.Popen([sys.executable, "-c", hold, str(self.lock_file)], text=True,
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 env={**os.environ, "PYTHONPATH": str(ROOT / "src")})
+        with other:
+            self.assertEqual("held\n", other.stdout.readline())
+            with self.assertRaisesRegex(ToolError, "another AI app"):
+                mcp_server.download_courses([1])
+            self.assertEqual("none", mcp_server.download_status()["status"])
+            other.kill()  # even a crash must release the lock
+        mcp_server.download_courses([1])
+        self.assertEqual("completed", self.finish(0)["status"])
+
+    def test_a_long_log_still_names_every_failed_item(self) -> None:
+        script = ("import sys; sys.stdout.reconfigure(encoding='utf-8')\n"
+                  "for i in range(100): print(f'  ✗ file{i}.pdf')\n"
+                  "for i in range(200): print(f'  ↑ up{i}')\nsys.exit(1)")
+        with mock.patch.object(mcp_server, "CLI", [sys.executable, "-c", script]):
+            mcp_server.download_courses([1])
+            output = self.finish(1)["courses"][0]["output"].splitlines()
+        self.assertEqual([f"  ✗ file{i}.pdf" for i in range(100)], output[:100])
+        self.assertEqual("  ↑ up199", output[-1])
+        self.assertLess(len(output), 150)
 
     def test_no_courses_is_an_error(self) -> None:
         with self.assertRaises(ToolError):
