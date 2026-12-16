@@ -31,6 +31,7 @@ Download NTU COOL course files, announcements, pages, and videos to your compute
 - [下載結果](#下載結果)
 - [常用指令](#常用指令)
 - [儲存位置與雙向同步](#儲存位置與雙向同步)
+- [讓 AI 助理下載（MCP）](#讓-ai-助理下載mcp)
 - [疑難排解](#疑難排解)
 - [授權、隱私與使用規範](#授權隱私與使用規範)
 
@@ -150,6 +151,44 @@ gcm_material/
 - 使用自訂 Canvas 網址時，先用 `ntu-cool-session --base-url https://你的Canvas網域 --headers-file 路徑` 匯出該網域專用的登入檔，再用同一個網址與登入檔執行下載。
 
 </details>
+
+## 讓 AI 助理下載（MCP）
+
+接上 Claude Code 或 Claude Desktop 後，可以直接說「列出我的課程」或「下載演算法和線性代數的教材」。伺服器在你的電腦上執行，網頁版與手機版無法使用。
+
+先安裝選用套件（macOS 改用 `python3`），並登入一次：
+
+```powershell
+python -m pip install --upgrade "get-class-material[mcp]"
+ntu-cool-materials courses --refresh-session
+```
+
+**Claude Code**
+
+```powershell
+claude mcp add --scope user ntu-cool -- ntu-cool-materials mcp
+```
+
+**Claude Desktop**　在設定檔 `claude_desktop_config.json` 加入以下內容，再重新啟動。找不到 `python` 時，`command` 請改填 Python 的完整路徑。
+
+```json
+{
+  "mcpServers": {
+    "ntu-cool": { "command": "python", "args": ["-P", "-m", "ntu_cool_materials", "mcp"] }
+  }
+}
+```
+
+| 工具 | 用途 |
+| --- | --- |
+| `list_courses` | 列出進行中的課程與課程 ID |
+| `download_courses` | 在背景依序下載一門或多門課。預設略過影片，要求時才會下載 |
+| `download_status` | 查詢每門課的進度、存放位置與失敗項目 |
+
+- 教材存到你原本設定的位置，選 `drive` 或 `both` 時也會同步到雲端硬碟。
+- 多門課會依序下載，一門失敗不影響其他課。整批結束後才能再開始下一批，同時開著多個 AI 程式時也一樣。
+- 關閉 AI 程式會中斷下載，重新下載相同課程即可接續。
+- 登入過期時，請自己在終端機執行上面的登入指令。帳號密碼不會經過 AI，但課程名稱與下載紀錄會傳給你使用的 AI 服務。
 
 ## 疑難排解
 

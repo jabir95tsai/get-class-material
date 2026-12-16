@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import sqlite3
@@ -9,7 +10,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from collections.abc import Mapping
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any
+from typing import Any, BinaryIO
 
 from .core.naming import (
     WINDOWS_RESERVED_NAMES as WINDOWS_RESERVED_NAMES,
@@ -28,6 +29,30 @@ def sha256_file(path: Path) -> str:
 
 def utc_now_iso() -> str:
     return datetime.now(UTC).replace(microsecond=0).isoformat()
+
+
+def lock_file(path: Path) -> BinaryIO:
+    """Take an exclusive lock and hold it until the returned file is closed or the process exits.
+
+    Raises BlockingIOError while another holder has it. Keep the file on disk, so everyone locks the same one.
+    """
+    guard = path.open("a+b")
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            guard.seek(0)
+            msvcrt.locking(guard.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(guard.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        guard.close()
+        if exc.errno not in {errno.EACCES, errno.EAGAIN}:
+            raise
+        raise BlockingIOError(exc.errno, "Already locked", str(path)) from exc
+    return guard
 
 
 def atomic_write_text(path: Path, text: str) -> None:

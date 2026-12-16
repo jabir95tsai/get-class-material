@@ -1,7 +1,6 @@
 """Read, validate, lock and atomically persist the per-course Gemini Notebook journal."""
 from __future__ import annotations
 
-import errno
 import json
 import os
 import tempfile
@@ -10,7 +9,7 @@ from pathlib import Path
 
 from .i18n import t
 from .gemini_notebook_models import ANNOUNCEMENT_PATHS, SYLLABUS_PATHS, GeminiNotebookError, validate_notebook_url
-from .storage import hide_file
+from .storage import hide_file, lock_file
 
 
 STATE_NAME = ".notebooklm-import.json"
@@ -64,24 +63,12 @@ def save_state(path: Path, state: dict) -> None:
 def import_lock(root: Path):
     """Serialize imports and let the OS release the lock when a process exits."""
     marker = root / ".notebooklm-import.lock"
-    # Keep the same file on disk so every process locks the same filesystem object.
-    with (root / ".notebooklm-import.guard").open("a+b") as guard:
-        try:
-            if os.name == "nt":
-                import msvcrt
-
-                guard.seek(0)
-                msvcrt.locking(guard.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(guard.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            if exc.errno not in {errno.EACCES, errno.EAGAIN}:
-                raise
-            raise GeminiNotebookError(t("此課程已有匯入工作正在執行，請等它結束後再試。",
-                                        "An import is already running for this course. Wait for it to finish before retrying.")) from exc
-
+    try:
+        guard = lock_file(root / ".notebooklm-import.guard")
+    except BlockingIOError as exc:
+        raise GeminiNotebookError(t("此課程已有匯入工作正在執行，請等它結束後再試。",
+                                    "An import is already running for this course. Wait for it to finish before retrying.")) from exc
+    with guard:
         # Older versions create a file here. A directory marks an import protected by the OS lock.
         try:
             marker.mkdir()

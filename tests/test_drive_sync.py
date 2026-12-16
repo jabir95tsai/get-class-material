@@ -4,6 +4,7 @@ import contextlib
 import hashlib
 import io
 import os
+import sys
 import tempfile
 import unittest
 from datetime import UTC, datetime
@@ -11,7 +12,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from ntu_cool_materials import drive_sync
+from ntu_cool_materials import cli, drive_sync
 from ntu_cool_materials.drive_sync import FOLDER, ROOT_NAME, Drive, DriveCourse, course_folders, pull
 
 
@@ -344,6 +345,27 @@ class SharedSignInTests(unittest.TestCase):
         with self.assertRaises(drive_sync.DriveError) as caught:
             self.sign_in(None, None)
         self.assertNotIn("accounts.google.com", str(caught.exception))
+
+    def test_headless_download_never_opens_a_drive_sign_in(self) -> None:
+        for storage in ("drive", "both"):
+            with self.subTest(storage), tempfile.TemporaryDirectory() as tmp:
+                args = cli._build_parser().parse_args(
+                    ["download-course", "--course-id=1", "--headless", f"--storage={storage}"])
+                course_dir = Path(tmp) / "course (1)"
+                course_dir.mkdir()
+                modules = {name: mock.MagicMock() for name in (
+                    "google", "google.auth", "google.auth.exceptions", "google.auth.transport",
+                    "google.auth.transport.requests", "google.oauth2", "google.oauth2.credentials",
+                    "google_auth_oauthlib", "google_auth_oauthlib.flow", "googleapiclient", "googleapiclient.discovery")}
+                with mock.patch.dict(sys.modules, modules), \
+                     mock.patch.object(drive_sync, "_home", return_value=Path(tmp) / "config"), \
+                     mock.patch.object(drive_sync, "drive_available", return_value=True), \
+                     mock.patch.object(drive_sync, "token_file", return_value=Path(tmp) / "no-token.json"), \
+                     mock.patch.object(drive_sync, "client_file", return_value=Path(__file__)), \
+                     mock.patch.object(drive_sync, "_sign_in") as sign_in:
+                    with self.assertRaisesRegex(drive_sync.DriveError, "get-class-material"):
+                        cli._download_prepare(args)(course_dir)
+                    sign_in.assert_not_called()
 
     def test_profile_browser_falls_back_to_the_default_browser(self) -> None:
         browser = drive_sync._ProfileBrowser(Path("profile"))
