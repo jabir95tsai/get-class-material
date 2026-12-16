@@ -25,6 +25,9 @@ The use of information received from Google APIs adheres to the [Google API Serv
 登入工作階段與 cookie 只存在你的電腦，不會傳給開發者。匯入 Gemini Notebook 時，教材會上傳到你自己的 Google 帳號。
 Sign-in sessions and cookies stay on your computer and are never sent to the developer. Gemini Notebook imports upload materials to your own Google account.
 
+選用的 MCP 功能會把課程名稱、課程 ID 和下載紀錄（含存放路徑與失敗的檔名）交給你自己接上的 AI 程式，不會提供密碼或 cookie。
+The optional MCP feature gives the AI client you connect your course names, course IDs and download log (including the folder path and failed file names), never your password or cookies.
+
 ## 聯絡 / Contact
 
 問題請到 <https://github.com/jabir95tsai/get-class-material/issues> 回報。

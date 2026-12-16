@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import sys
 import tempfile
 from contextlib import nullcontext
 from functools import cache
@@ -42,6 +43,15 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if getattr(args, "lang", None):
         set_lang(args.lang)
+
+    if args.command == "mcp":
+        try:
+            from .mcp_server import run
+        except ImportError:
+            # stdout carries the MCP protocol.
+            print("The MCP server needs:", console.pip_install_hint('"get-class-material[mcp]"'), file=sys.stderr)
+            return 1
+        return run()
 
     if hasattr(args, "gemini_notebook_max_sources"):
         if args.gemini_notebook_max_sources is not None and args.gemini_notebook_max_sources < 1:
@@ -336,6 +346,8 @@ def _build_parser() -> argparse.ArgumentParser:
     for target in (course, notebook):
         target.add_argument("--lang", choices=["zh", "en"], default="zh",
                             help="UI language (default: zh / Traditional Chinese).")
+
+    subparsers.add_parser("mcp", help="Run the MCP server for local AI clients (started by the client).")
 
     sync = subparsers.add_parser("sync", help="Download course files and module metadata.")
     sync.add_argument("--state", default="active", help="Canvas enrollment_state filter.")

@@ -41,7 +41,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
       - name: Install package
-        run: pip install -e .
+        run: pip install -e ".[mcp]"
       - name: Run the installed command
         run: get-class-material --version
       - name: Run unit tests

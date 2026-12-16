@@ -44,6 +44,7 @@ lint = ["ruff==0.16.1", "mypy==2.3.0"]
 excel = ["markitdown[xlsx,xls]>=0.1.2"]
 drive = ["google-api-python-client>=2.100", "google-auth-oauthlib>=1.2"]
 gemini-notebook = ["notebooklm-py[browser]==0.8.6", "markitdown[xlsx,xls]>=0.1.2", "markdown-it-py>=3,<5"]
+mcp = ["mcp>=2,<3"]
 notebooklm = ["notebooklm-py[browser]==0.8.6", "markitdown[xlsx,xls]>=0.1.2", "markdown-it-py>=3,<5"]
 
 [tool.setuptools.packages.find]
