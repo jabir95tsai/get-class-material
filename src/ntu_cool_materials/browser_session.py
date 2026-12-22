@@ -16,7 +16,8 @@ from .storage import atomic_write_text
 
 # Smart App Control kills Playwright's unsigned Chromium with
 # STATUS_SYSTEM_INTEGRITY_POLICY_VIOLATION (0xC0E90002); Google-signed Chrome is allowed.
-_BLOCKED_BY_APP_CONTROL = "exitCode=3236495362"
+# If only chrome.dll is blocked, chrome.exe logs ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION (0x11C7).
+_BLOCKED_BY_APP_CONTROL = ("exitCode=3236495362", "(0x11C7)")
 
 
 def launch_persistent_context(playwright, profile_dir: Path, **kwargs):
@@ -30,8 +31,9 @@ def launch_persistent_context(playwright, profile_dir: Path, **kwargs):
         # doesn't identify a specific Windows policy or other OS cause.
         message = str(exc)
         reason = message.partition("\n")[0].strip()
-        if _BLOCKED_BY_APP_CONTROL in message:
-            reason = _BLOCKED_BY_APP_CONTROL
+        blocked = next((marker for marker in _BLOCKED_BY_APP_CONTROL if marker in message), None)
+        if blocked:
+            reason = blocked
         elif sys.platform != "win32" or not reason.endswith("spawn UNKNOWN"):
             raise
 
