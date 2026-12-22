@@ -135,6 +135,18 @@ class ChromeFallbackTests(unittest.TestCase):
         self.assertEqual(retry["channel"], "chrome")
         self.assertEqual(Path(retry["user_data_dir"]), Path("p/profile_chrome"))
 
+    def test_blocked_chrome_dll_falls_back_to_chrome(self) -> None:
+        from ntu_cool_materials.browser_session import launch_persistent_context
+
+        pw = Mock()
+        pw.chromium.launch_persistent_context.side_effect = [
+            Exception("BrowserType.launch_persistent_context: Target page, context or browser has been closed\n"
+                      "Browser logs:\nFailed to load Chrome DLL from chrome.dll: 應用程式控制原則已封鎖此檔案。 (0x11C7)\n"
+                      "<process did exit: exitCode=7, signal=null>"), "ctx"]
+        with patch("builtins.print"):
+            self.assertEqual(launch_persistent_context(pw, Path("p/profile")), "ctx")
+        self.assertEqual(pw.chromium.launch_persistent_context.call_args.kwargs["channel"], "chrome")
+
     def test_other_launch_errors_are_not_retried(self) -> None:
         from unittest import mock
         from ntu_cool_materials.browser_session import launch_persistent_context

@@ -17,11 +17,10 @@ Download NTU COOL course files, announcements, pages, and videos to your compute
 
 ---
 
-## 1.2.3 更新重點
+## 1.2.4 更新重點
 
-- **補回缺少的教材**　使用 `both` 時，重新選取課程就會比對本機與 Google 雲端硬碟。只想把教材存在本機，可選 `local`。
-- **保留下載進度**　純雲端模式會保留未完成的下載。工具在需要下載影片時才檢查影音工具。
-- **先預覽，再匯入**　Gemini Notebook 預覽不會抓回整支影片。選定筆記本後才轉檔，唯讀核對不會上傳教材。
+- **Chromium 被 Windows 封鎖時改用 Chrome 或 Edge**　「應用程式控制原則」擋下 `chrome.dll`（0x11C7）時，登入會自動改用已安裝的 Google Chrome 或 Microsoft Edge。首次切換需重新登入。
+- **讓 AI 助理下載教材**　新增選用的 MCP 伺服器，可從 Claude Code 或 Claude Desktop 列出課程並下載，見[設定方式](#讓-ai-助理下載mcp)。
 
 已安裝舊版的使用者可執行 `get-class-material`，看到更新提示時按 Enter。升級會保留原本的儲存設定。
 
@@ -201,7 +200,7 @@ claude mcp add --scope user ntu-cool -- ntu-cool-materials mcp
 | NTU COOL 登入已過期 | 執行 `get-class-material --refresh-session`，在瀏覽器完成登入。 |
 | Windows 重新登入時顯示 `spawn UNKNOWN` | Chromium 無法啟動時，工具會依序嘗試 Google Chrome 和 Microsoft Edge。各瀏覽器使用獨立的登入資料夾，首次切換時請重新登入。若三者都失敗，請確認 Chrome 或 Edge 已安裝且可執行，再執行 `get-class-material --refresh-session`。 |
 | 缺少 Chromium、FFmpeg 或 Node.js | 執行 `ntu-cool-materials doctor --fix`。若指令找不到，可改用 `python -m ntu_cool_materials doctor --fix`（macOS 用 `python3`）。 |
-| Windows 顯示「應用程式控制原則已封鎖此檔案」（WinError 4551） | 若被封鎖的是 `get-class-material.exe`，表示還在用 1.2.1 之前的版本：先執行 `python -m pip install --upgrade get-class-material`，再重新執行 `get-class-material`；仍無法啟動時改用 `python -m ntu_cool_materials pick`。若被封鎖的是 Chromium，可安裝 [Google Chrome](https://www.google.com/chrome/) 作為登入備援。 |
+| Windows 顯示「應用程式控制原則已封鎖此檔案」（WinError 4551） | 若被封鎖的是 `get-class-material.exe`，表示還在用 1.2.1 之前的版本：先執行 `python -m pip install --upgrade get-class-material`，再重新執行 `get-class-material`；仍無法啟動時改用 `python -m ntu_cool_materials pick`。若被封鎖的是 Chromium（包括 `chrome.dll`，錯誤碼 `0x11C7`），請更新到 1.2.4 以上，工具會自動改用 Google Chrome 或 Microsoft Edge；兩者都沒有時，請安裝 [Google Chrome](https://www.google.com/chrome/)。 |
 | Windows 找不到 `winget` | 從 Microsoft Store 安裝 **App Installer**，或手動安裝 [FFmpeg](https://www.gyan.dev/ffmpeg/builds/) 和 [Node.js](https://nodejs.org/)。裝完請重開 PowerShell。 |
 | 雲端硬碟授權時 Google 說「目前無法登入帳戶」 | 工具會自動改在你平常用的瀏覽器打開授權頁，在那裡登入並按「允許」。沒有自動打開時，重新執行同一個指令。 |
 | 雲端硬碟功能顯示「尚未安裝」 | Windows 執行 `python -m pip install --upgrade "get-class-material[drive]"`，macOS 改用 `python3`。 |
